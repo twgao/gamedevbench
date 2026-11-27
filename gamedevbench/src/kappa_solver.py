@@ -38,11 +38,12 @@ PROFILES = {
     "guide": {"guide", "visual", "cleanup", "time"},
     "v0": {"guide", "gdcheck", "visual", "cleanup", "time"},
     "v1": {"guide", "robust", "gdcheck", "visual", "cleanup", "time"},
+    "v2": {"guide", "robust", "gdcheck", "selftest", "visual", "cleanup", "time"},
     "guide-robust": {"guide", "robust", "visual", "cleanup", "time"},
     "v0-verify": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-resume"},
     "v0-review": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-fresh"},
 }
-KNOWN_FEATURES = {"guide", "robust", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh"}
+KNOWN_FEATURES = {"guide", "robust", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh"}
 RESERVE_SECONDS = 20          # kept back for cleanup and writing the result
 MIN_VERIFY_SECONDS = 100      # skip the second pass when less than this remains
 VERIFY_SHARE = 0.30           # share of the budget held for the second pass

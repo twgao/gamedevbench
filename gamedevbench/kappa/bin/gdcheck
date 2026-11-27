@@ -1600,6 +1600,49 @@ def cmd_shot(args):
 
 # --------------------------------------------------------------------------- command line
 
+def cmd_exec(args):
+    """Run a throwaway check script against the private, imported copy of the project."""
+    ctx = Ctx(args)
+    prepare(ctx)
+    script = Path(args.script).expanduser().resolve()
+    if not script.is_file():
+        raise ToolFailure("script not found: %s" % script)
+    try:
+        script.relative_to(ctx.project)
+        inside = True
+    except ValueError:
+        inside = False
+    if ctx.broken_project:
+        return broken_project_report(ctx, "EXEC %s" % script.name)
+    limit = ctx.limit(60.0)
+    result = run_engine(ctx, ["--headless", "--path", str(ctx.mirror), "--fixed-fps", "60", "--script", str(script)], limit, "exec")
+    log = EngineLog(result.text, ctx.mirror)
+    ctx.check_project_loaded(log)
+    head = []
+    if result.timed_out:
+        head.append("EXEC %s: stopped after %d s without finishing (the script must call quit(); an await that never "
+                    "resumes or an endless loop also ends here)" % (script.name, result.secs))
+        _FLAGS["problem"] = True
+    else:
+        head.append("EXEC %s: exit code %s after %.1f s" % (script.name, result.rc, result.secs))
+        if result.rc not in (0, None):
+            _FLAGS["problem"] = True
+    if inside:
+        head.append("NOTE: this script is inside the project; keep check scripts under /tmp/kappa so they are not left behind.")
+    printed = [line for line in log.prints if line.strip()]
+    if any(line.lstrip().upper().startswith(("FAIL", "ASSERT")) for line in printed):
+        _FLAGS["problem"] = True
+    out = ["OUTPUT (%d lines)" % len(printed)] + ["  " + line for line in printed] if printed else ["OUTPUT: the script printed nothing"]
+    parts = [(head, None), (out, 2)]
+    lines, has_errors = engine_sections(log, "ENGINE")
+    if lines:
+        parts.append((lines, 1))
+    if has_errors:
+        _FLAGS["problem"] = True
+    emit(ctx, parts, "fewer prints in the script")
+    return EXIT_OK
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-C", "--project", metavar="DIR", default=argparse.SUPPRESS,
@@ -1657,6 +1700,14 @@ def build_parser():
     p.add_argument("filter", nargs="?", help="keep only members whose name contains this text (case-insensitive)")
     p.add_argument("--inherited", action="store_true", help="include members of parent classes")
     p.set_defaults(func=cmd_doc)
+
+    p = sub.add_parser("exec", parents=[common], help="run your own check script against the project",
+                       description="Runs a GDScript file that extends SceneTree against a private, imported copy of the project "
+                                   "(res:// paths work, autoloads are loaded, nothing is written into the project). Do the work in "
+                                   "_initialize(), print one line per check (start a failed check's line with FAIL) and call quit(). "
+                                   "Exit code 1 when the script prints FAIL, exits non-zero, raises engine errors or does not finish.")
+    p.add_argument("script", help="path to a .gd file that extends SceneTree, kept outside the project (for example /tmp/kappa/check.gd)")
+    p.set_defaults(func=cmd_exec)
 
     p = sub.add_parser("shot", parents=[common], help="render frames to one contact-sheet image",
                        description="Render the main scene (or --scene) with a real window, pick up to K evenly spaced frames, "

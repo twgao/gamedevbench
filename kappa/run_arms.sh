@@ -9,7 +9,8 @@ mkdir -p ~/runs ~/src
 queue=$1; shift
 for spec in "$@"; do
   kind=${spec%%:*}; arg=${spec#*:}
-  if [ "$kind" = kappa ]; then name="kappa_${arg//+/_}_${TAG}"; export KAPPA_PROFILE="$arg"; agent=kappa
+  suffix=""; case "$arg" in *@*) suffix="_${arg#*@}"; arg=${arg%@*};; esac
+  if [ "$kind" = kappa ]; then name="kappa_${arg//+/_}_${TAG}${suffix}"; export KAPPA_PROFILE="$arg"; agent=kappa
   else name="base_codex_${TAG}_${arg}"; unset KAPPA_PROFILE; agent=codex; fi
   src=~/src/$name
   rm -rf "$src" && cp -al ~/gdb-dev "$src" && rm -rf "$src/.venv" "$src/tasks/test_result" && mkdir -p "$src/tasks/test_result"

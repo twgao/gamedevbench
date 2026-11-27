@@ -81,6 +81,24 @@ Run `gdcheck <command> --help` for options. Prefer these to ad-hoc engine script
 output is shorter.
 """
 
+SELFTEST = """
+## Test your work the way the checks will
+
+Before you finish, write a throwaway check script at /tmp/kappa/check.gd and run it with
+`gdcheck exec /tmp/kappa/check.gd`. It runs against a private copy of the project, so res:// paths and autoloads
+work and nothing is left behind. The script extends SceneTree, does its work in `_initialize()`, prints one line
+per check starting with OK or FAIL, and calls `quit()` at the end. Make it do what an automated check would do,
+using only what the task text states:
+- load each scene you changed and add it as a child of a plain Node; when a scene could be instanced more than
+  once, add two copies and confirm that each copy only affects itself;
+- wait two frames (`await process_frame`), then look nodes up by the exact names and paths in the task text and
+  compare the stated types, property values, groups and assigned resources;
+- call the methods and callbacks the task names directly, with synthetic input events or plain arguments, and
+  check each stated outcome immediately afterwards and again one frame later.
+Fix what fails and rerun until every line is OK. Skip this only when the task changes nothing that can be loaded
+or called.
+"""
+
 VISUAL_WITH_GDCHECK = """
 When the task changes how something looks or moves (sprites, animation, shaders, materials, particles, UI
 layout, cameras, lighting), render it with `gdcheck shot` and look at the image before you finish.
@@ -145,6 +163,8 @@ def build_task_prompt(instruction: str, features: set, minutes: int) -> str:
         text += ROBUST
     if "gdcheck" in features:
         text += GDCHECK
+    if "selftest" in features and "gdcheck" in features:
+        text += SELFTEST
     if "visual" in features:
         text += VISUAL_WITH_GDCHECK if "gdcheck" in features else VISUAL_PLAIN
     if "cleanup" in features:
