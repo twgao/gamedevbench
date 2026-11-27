@@ -8,6 +8,7 @@ from gamedevbench.src.base_solver import BaseSolver
 from gamedevbench.src.claude_code_solver import ClaudeCodeSolver
 from gamedevbench.src.mini_swe_solver import MiniSweSolver
 from gamedevbench.src.codex_solver import CodexSolver
+from gamedevbench.src.kappa_solver import KappaSolver
 from gamedevbench.src.gemini_solver import GeminiSolver
 from gamedevbench.src.opencode_solver import OpenCodeSolver
 from gamedevbench.src.muse_solver import MuseSolver
@@ -29,6 +30,7 @@ class SolverFactory:
         "claude-code": ClaudeCodeSolver,
         "mini-swe": MiniSweSolver,
         "codex": CodexSolver,
+        "kappa": KappaSolver,
         "gemini-cli": GeminiSolver,
         "opencode": OpenCodeSolver,
         "muse": MuseSolver,
@@ -107,7 +109,7 @@ class SolverFactory:
         }
 
         # Add model parameter for solvers that support it
-        if agent in ["claude-code", "mini-swe", "openhands", "gemini-cli", "codex", "opencode", "muse"]:
+        if agent in ["claude-code", "mini-swe", "openhands", "gemini-cli", "codex", "opencode", "muse", "kappa"]:
             should_pass_model = bool(model)
             if agent in ["gemini-cli", "codex", "opencode"] and model == "claude":
                 should_pass_model = False

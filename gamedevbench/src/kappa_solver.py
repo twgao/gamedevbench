@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Kappa solver: a harness around a vendor agent runtime (Codex CLI or Claude Code).
+
+The model, its tools and its file access are the vendor runtime's. Kappa adds, behind switches:
+  guide    a working method aimed at the benchmark's published failure causes
+  gdcheck  an engine-backed inspection command on PATH
+  visual   render-and-look guidance for visual tasks
+  cleanup  scratch space outside the project, and removal of leftover scratch files
+  time     a stated time budget and an internal deadline
+  verify   a second pass that re-checks the work from disk (resume the session, or a fresh reviewer)
+
+The switch set comes from the KAPPA_PROFILE environment variable so two runs can differ in exactly one
+switch. `none` reproduces the vendor solver's behaviour and is the control for every comparison.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Optional
+
+from gamedevbench.kappa import prompts
+from gamedevbench.src.base_solver import BaseSolver
+from gamedevbench.src.utils.data_types import SolverResult, TokenUsage
+from gamedevbench.src.utils.prompts import create_task_prompt
+
+KAPPA_ROOT = Path(__file__).resolve().parents[1] / "kappa"
+SCRATCH = Path("/tmp/kappa")
+PROFILES = {
+    "none": set(),
+    "guide": {"guide", "visual", "cleanup", "time"},
+    "v0": {"guide", "gdcheck", "visual", "cleanup", "time"},
+    "v1": {"guide", "robust", "gdcheck", "visual", "cleanup", "time"},
+    "guide-robust": {"guide", "robust", "visual", "cleanup", "time"},
+    "v0-verify": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-resume"},
+    "v0-review": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-fresh"},
+}
+KNOWN_FEATURES = {"guide", "robust", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh"}
+RESERVE_SECONDS = 20          # kept back for cleanup and writing the result
+MIN_VERIFY_SECONDS = 100      # skip the second pass when less than this remains
+VERIFY_SHARE = 0.30           # share of the budget held for the second pass
+SCRATCH_PREFIXES = ("tmp", "temp", "scratch", "debug", "verify", "check", "probe", "inspect", "output", "kappa_")
+MEDIA_SUFFIXES = {".avi", ".wav", ".mp4", ".webm", ".ogv", ".png", ".jpg", ".jpeg", ".gif"}
+CODEX_DISABLED_FEATURES = (
+    "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
+    "enable_mcp_apps", "image_generation", "in_app_browser", "memories", "plugins", "remote_plugin",
+    "standalone_web_search",
+)
+
+
+def parse_profile(value: Optional[str]) -> tuple[str, set]:
+    name = (value or "v0").strip()
+    if name in PROFILES:
+        return name, set(PROFILES[name])
+    features = {part.strip() for part in name.split("+") if part.strip()}
+    unknown = features - KNOWN_FEATURES
+    if unknown:
+        raise ValueError(f"Unknown KAPPA_PROFILE switches: {sorted(unknown)}")
+    return name, features
+
+
+def _add_usage(total: TokenUsage, part: Optional[TokenUsage]) -> None:
+    if not part:
+        return
+    for field in ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens"):
+        setattr(total, field, getattr(total, field) + getattr(part, field))
+
+
+class KappaSolver(BaseSolver):
+    SUPPORTS_MCP = False
+    SUPPORTS_SYSTEM_PROMPT = True
+    SUPPORTS_EFFORT = True
+
+    def __init__(
+        self,
+        timeout_seconds: Optional[int] = 600,
+        debug: bool = False,
+        use_mcp: bool = False,
+        use_runtime_video: bool = False,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+    ):
+        super().__init__(timeout_seconds, debug, use_mcp, use_runtime_video)
+        self.model = model
+        self.effort = effort
+        self.runtime = "claude" if (model or "").lower().startswith("claude") else "codex"
+        self.profile_name, self.features = parse_profile(os.environ.get("KAPPA_PROFILE"))
+        self.confined = os.environ.get("GAMEDEVBENCH_CONFINED") == "1"
+        self.log: list[dict] = []
+
+    @staticmethod
+    def is_rate_limit_error(error_message: str) -> bool:
+        text = error_message.lower()
+        keywords = ("overloaded", "rate limit", "rate_limit", "ratelimit", "quota exceeded", "quota_exceeded",
+                    "too many requests", "usage limit", "insufficient_quota")
+        return bool(re.search(r"\b429\b", text)) or any(k in text for k in keywords)
+
+    # ------------------------------------------------------------------ orchestration
+    def solve_task(self) -> SolverResult:
+        config = self.load_config()
+        if not config or "instruction" not in config:
+            return SolverResult(success=False, message="Could not load task configuration", duration_seconds=0.0)
+        instruction = config["instruction"]
+        started = time.time()
+        budget = float(self.timeout_seconds) if self.timeout_seconds else 0.0
+        deadline = started + budget - RESERVE_SECONDS if budget else None
+        remaining = lambda: (deadline - time.time()) if deadline else None
+
+        workspace = Path.cwd()
+        before = self._snapshot(workspace)
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        environment = dict(os.environ)
+        if "gdcheck" in self.features:
+            environment["PATH"] = f"{KAPPA_ROOT / 'bin'}:{environment.get('PATH', '')}"
+        environment["KAPPA_SCRATCH"] = str(SCRATCH)
+
+        if self.features:
+            prompt = prompts.build_task_prompt(instruction, self.features, int(budget // 60))
+        else:
+            prompt = create_task_prompt(config, self.use_runtime_video, False)  # the vendor solvers' prompt, unchanged
+
+        wants_verify = bool({"verify-resume", "verify-fresh"} & self.features)
+        usage, cost, model_used, messages, outputs = TokenUsage(), 0.0, self.model or self.runtime, [], []
+        rate_limited = False
+
+        solve_limit = remaining()
+        if wants_verify and solve_limit is not None:
+            solve_limit = max(60.0, solve_limit - budget * VERIFY_SHARE)
+        stage = self._run_stage("solve", prompt, environment, solve_limit, session=None)
+        _add_usage(usage, stage["usage"]); cost += stage["cost"]; model_used = stage["model"] or model_used
+        messages.append(f"solve: {stage['status']}"); outputs.append(stage["stdout"]); rate_limited |= stage["rate_limited"]
+
+        left = remaining()
+        if wants_verify and stage["status"] in ("completed", "deadline") and (left is None or left >= MIN_VERIFY_SECONDS):
+            resume = "verify-resume" in self.features and stage["session"]
+            template = prompts.VERIFY_RESUME if resume else prompts.VERIFY_FRESH
+            text = template.format(instruction=instruction)
+            if not resume:
+                text += prompts.BASE + (prompts.GDCHECK if "gdcheck" in self.features else "") + prompts.CLEAN
+            verify = self._run_stage("verify", text, environment, left, session=stage["session"] if resume else None)
+            _add_usage(usage, verify["usage"]); cost += verify["cost"]
+            messages.append(f"verify({'resume' if resume else 'fresh'}): {verify['status']}"); outputs.append(verify["stdout"])
+            rate_limited |= verify["rate_limited"]
+        elif wants_verify:
+            messages.append("verify: skipped")
+
+        removed = self._cleanup(workspace, before) if "cleanup" in self.features else []
+        if removed:
+            messages.append(f"removed scratch: {', '.join(removed[:12])}")
+
+        header = {"kappa_profile": self.profile_name, "features": sorted(self.features), "runtime": self.runtime,
+                  "stages": self.log, "removed": removed}
+        failed = stage["status"] == "error"
+        return SolverResult(
+            success=not failed,
+            message=f"[kappa {self.profile_name}] " + "; ".join(messages) + (f"; {stage['error']}" if failed else ""),
+            duration_seconds=time.time() - started,
+            stdout="KAPPA_HEADER " + json.dumps(header) + "\n" + "\n".join(outputs),
+            stderr=stage["error"] if failed else "",
+            token_usage=usage if (usage.total_tokens or usage.cache_read_tokens) else None,
+            model=model_used,
+            cost_usd=cost,
+            is_rate_limited=rate_limited and failed,
+        )
+
+    def _run_stage(self, name: str, prompt: str, environment: dict, limit: Optional[float], session: Optional[str]) -> dict:
+        started = time.time()
+        try:
+            if self.runtime == "claude":
+                result = asyncio.run(self._claude(prompt, environment, limit, session))
+            else:
+                result = self._codex(prompt, environment, limit, session)
+        except Exception as error:  # the workspace is still graded, so report and carry on
+            result = {"status": "error", "error": str(error), "stdout": "", "usage": None, "cost": 0.0, "model": None, "session": None}
+        result.setdefault("error", "")
+        result["rate_limited"] = result["status"] == "error" and self.is_rate_limit_error(result["error"])
+        entry = {"stage": name, "status": result["status"], "seconds": round(time.time() - started, 1),
+                 "resumed": bool(session)}
+        if result["usage"]:
+            entry.update(input=result["usage"].input_tokens, cached=result["usage"].cache_read_tokens,
+                         output=result["usage"].output_tokens, cost=round(result["cost"], 4))
+        self.log.append(entry)
+        return result
+
+    # ------------------------------------------------------------------ Codex runtime
+    def _codex(self, prompt: str, environment: dict, limit: Optional[float], session: Optional[str]) -> dict:
+        from gamedevbench.src.codex_solver import CodexSolver
+
+        parser = CodexSolver(model=self.model, effort=self.effort)
+        command = ["codex"]
+        if self.confined:
+            for feature in CODEX_DISABLED_FEATURES:
+                command.extend(["--disable", feature])
+        command.extend(["-a", "never", "exec"])
+        if session:
+            command.append("resume")
+        command.extend(["--skip-git-repo-check", "--json"])
+        if self.model:
+            command.extend(["-m", self.model])
+        if self.effort:
+            command.extend(["-c", f'model_reasoning_effort="{self.effort}"'])
+        # Inside the benchmark's own Bubblewrap boundary Codex cannot nest a second sandbox.
+        sandbox = "danger-full-access" if self.confined else "workspace-write"
+        command.extend(["-c", f'sandbox_mode="{sandbox}"'])
+        if session:
+            command.extend([session, prompt])
+        else:
+            command.extend(["-C", str(Path.cwd()), prompt])
+
+        status, stdout, stderr, code = self._run(command, environment, limit)
+        usage = parser._parse_token_usage(stdout)
+        model = parser._parse_model_name(stdout) or self.model
+        found = re.search(r'"type":"thread\.started","thread_id":"([^"]+)"', stdout)
+        if status == "completed" and code != 0:
+            status = "error"
+        return {"status": status, "error": f"codex exit {code}: {stderr.strip()[-600:]}" if status == "error" else "",
+                "stdout": stdout, "usage": usage, "cost": usage.calculate_cost(model or "codex") if usage else 0.0,
+                "model": model, "session": found.group(1) if found else session}
+
+    @staticmethod
+    def _run(command: list, environment: dict, limit: Optional[float]) -> tuple[str, str, str, int]:
+        """Runs a command in its own process group so a deadline also stops the engines it started."""
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env=environment, cwd=os.getcwd(), start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=limit if limit and limit > 0 else None)
+            return "completed", stdout, stderr, process.returncode
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(process.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    process.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            stdout, stderr = process.communicate()
+            return "deadline", stdout or "", stderr or "", -1
+
+    # ------------------------------------------------------------------ Claude Code runtime
+    async def _claude(self, prompt: str, environment: dict, limit: Optional[float], session: Optional[str]) -> dict:
+        import gamedevbench.src.claude_code_solver  # noqa: F401  (installs the tolerant message parser)
+        from claude_agent_sdk import ClaudeAgentOptions, query
+
+        options = dict(system_prompt="You are a Godot game development expert.", permission_mode="bypassPermissions",
+                       cwd=os.getcwd(), env={k: environment[k] for k in ("PATH", "KAPPA_SCRATCH")})
+        if self.confined:
+            options.update(
+                disallowed_tools=["WebFetch", "WebSearch"], setting_sources=[], skills=[],
+                sandbox={"enabled": True, "autoAllowBashIfSandboxed": True, "excludedCommands": [],
+                         "allowUnsandboxedCommands": False,
+                         "network": {"allowedDomains": [], "deniedDomains": ["*"], "allowAllUnixSockets": False},
+                         "enableWeakerNestedSandbox": True},
+            )
+        if self.model:
+            options["model"] = self.model
+        if self.effort:
+            options["effort"] = self.effort
+        if session:
+            options["resume"] = session
+
+        state = {"text": [], "usage": TokenUsage(), "cost": 0.0, "model": self.model, "session": session}
+
+        async def consume():
+            async for message in query(prompt=prompt, options=ClaudeAgentOptions(**options)):
+                if message is None:
+                    continue
+                state["text"].append(str(message))
+                if getattr(message, "session_id", None):
+                    state["session"] = message.session_id
+                usage = getattr(message, "usage", None)
+                if usage and type(message).__name__ == "ResultMessage":
+                    total = state["usage"]
+                    total.cache_read_tokens += usage.get("cache_read_input_tokens", 0)
+                    total.cache_write_tokens += usage.get("cache_creation_input_tokens", 0)
+                    # Count every input class so runs on different runtimes can be compared.
+                    total.input_tokens += usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+                    total.output_tokens += usage.get("output_tokens", 0)
+                    total.total_tokens = total.input_tokens + total.output_tokens
+                if getattr(message, "total_cost_usd", None):
+                    state["cost"] += message.total_cost_usd
+
+        status = "completed"
+        try:
+            await asyncio.wait_for(consume(), timeout=limit if limit and limit > 0 else None)
+        except asyncio.TimeoutError:
+            status = "deadline"
+        return {"status": status, "stdout": "\n".join(state["text"]), "usage": state["usage"], "cost": state["cost"],
+                "model": state["model"], "session": state["session"]}
+
+    # ------------------------------------------------------------------ workspace hygiene
+    @staticmethod
+    def _snapshot(workspace: Path) -> set:
+        return {str(p.relative_to(workspace)) for p in workspace.rglob("*") if p.is_file() and ".godot" not in p.parts}
+
+    @staticmethod
+    def _cleanup(workspace: Path, before: set) -> list:
+        """Removes files the run added that are scratch by name or type and that nothing in the project refers to."""
+        added = [p for p in workspace.rglob("*") if p.is_file() and ".godot" not in p.parts
+                 and str(p.relative_to(workspace)) not in before]
+        text_suffixes = {".tscn", ".tres", ".gd", ".gdshader", ".godot", ".cfg", ".json", ".import"}
+        corpus = ""
+        for path in workspace.rglob("*"):
+            if path.is_file() and path.suffix in text_suffixes and ".godot" not in path.parts:
+                try:
+                    corpus += path.read_text(errors="ignore")
+                except OSError:
+                    pass
+        removed = []
+        for path in added:
+            name, suffix = path.name.lower(), path.suffix.lower()
+            base = name.removesuffix(".import").removesuffix(".uid")
+            scratch_named = base.startswith(SCRATCH_PREFIXES)
+            always = suffix in {".log", ".pyc", ".tmp"} or "__pycache__" in path.parts
+            media = Path(base).suffix in MEDIA_SUFFIXES
+            helper = Path(base).suffix in {".py", ".sh"}
+            referenced = base in corpus and not always
+            if always or ((media or helper or scratch_named) and not referenced and (scratch_named or helper or media and scratch_named)):
+                try:
+                    path.unlink()
+                    removed.append(str(path.relative_to(workspace)))
+                except OSError:
+                    pass
+        for directory in sorted((p for p in workspace.rglob("*") if p.is_dir() and ".godot" not in p.parts), reverse=True):
+            if directory.name == "__pycache__" or (not any(directory.iterdir()) and str(directory.relative_to(workspace)) not in {str(Path(b).parent) for b in before}):
+                shutil.rmtree(directory, ignore_errors=True)
+        return removed

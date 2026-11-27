@@ -17,6 +17,12 @@ MODEL_PRICING = [
     ("claude-3-opus", {"input": 15.00, "cached_input": 15.00, "output": 75.00}),
     ("claude-3-haiku", {"input": 0.25, "cached_input": 0.25, "output": 1.25}),
     # OpenAI Codex / GPT
+    # OpenAI standard short-context prices read 2026-11-27 (prompts over 272K input tokens cost about double; not modelled).
+    ("gpt-6.2-astra", {"input": 8.00, "cached_input": 0.40, "output": 40.00}),
+    ("gpt-6.2-sol", {"input": 2.00, "cached_input": 0.10, "output": 10.00}),
+    ("gpt-6.1-sol", {"input": 2.00, "cached_input": 0.10, "output": 10.00}),
+    ("gpt-6-astra", {"input": 10.00, "cached_input": 1.00, "output": 50.00}),
+    ("gpt-5.6-sol", {"input": 4.00, "cached_input": 0.40, "output": 20.00}),
     ("gpt-5.3-codex", {"input": 1.75, "cached_input": 0.175, "output": 14.00}),
     ("gpt-5.2-codex", {"input": 1.75, "cached_input": 0.175, "output": 14.00}),
     ("gpt-5.1-codex-max", {"input": 1.25, "cached_input": 0.125, "output": 10.00}),

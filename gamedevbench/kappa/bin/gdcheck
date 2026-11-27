@@ -1,0 +1,1718 @@
+#!/usr/bin/env python3
+"""gdcheck: inspect a Godot 4 project as saved on disk, using the real engine.
+
+The project directory is never written to. Every engine launch runs against a private copy
+of the project kept under $KAPPA_SCRATCH (default /tmp/kappa), because the engine's asset
+import rewrites *.import files and creates *.uid files next to the sources.
+
+Exit codes: 0 = no problems, 1 = problems found, 2 = gdcheck itself could not do the job.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # not POSIX
+    fcntl = None
+
+EXIT_OK, EXIT_PROBLEMS, EXIT_TOOL = 0, 1, 2
+DEFAULT_MAX_CHARS = 6000
+HELPER = Path(__file__).resolve().parent.parent / "gd" / "gdcheck_helper.gd"
+MARK = "@@GDCHECK:"
+SMALL_FILE = 1 << 20
+IMPORT_TIMEOUT = 300.0
+SKIP_TOP_DIRS = {".godot", ".git"}
+SCENE_EXTS = (".tscn", ".scn")
+BUILTIN_TYPES = {
+    "bool", "int", "float", "String", "Vector2", "Vector2i", "Rect2", "Rect2i", "Vector3", "Vector3i",
+    "Transform2D", "Vector4", "Vector4i", "Plane", "Quaternion", "AABB", "Basis", "Transform3D", "Projection",
+    "Color", "StringName", "NodePath", "RID", "Callable", "Signal", "Dictionary", "Array", "Variant",
+    "PackedByteArray", "PackedInt32Array", "PackedInt64Array", "PackedFloat32Array", "PackedFloat64Array",
+    "PackedStringArray", "PackedVector2Array", "PackedVector3Array", "PackedColorArray", "PackedVector4Array",
+}
+
+
+class ToolFailure(Exception):
+    """gdcheck could not do its job (exit code 2)."""
+
+
+# --------------------------------------------------------------------------- engine process
+
+_ACTIVE: list = []
+_LIBC = None
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    except Exception:
+        _LIBC = None
+
+
+def _die_with_parent():
+    # Linux only: if gdcheck is killed outright, the kernel kills the engine too.
+    try:
+        _LIBC.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _on_signal(signum, _frame):
+    for proc in list(_ACTIVE):
+        _kill_group(proc)
+    sys.stderr.write("gdcheck: interrupted by signal %d; engine stopped\n" % signum)
+    os._exit(EXIT_TOOL)
+
+
+class EngineResult:
+    def __init__(self, rc, text, timed_out, secs, aborted=False):
+        self.rc, self.text, self.timed_out, self.secs, self.aborted = rc, text, timed_out, secs, aborted
+
+
+# Printed when the engine cannot load project.godot. In editor mode it then idles forever
+# instead of exiting, so a launch that prints one of these is stopped at once.
+FATAL_START_RE = re.compile(rb"Can't run project|Couldn't load project data|Can't open project")
+
+
+def run_engine(ctx, argv, timeout, name, watch_start=False):
+    """Run the engine with a hard time limit. The whole process group is always gone on return."""
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    log_path = ctx.work / ("%s-%d.log" % (name, os.getpid()))
+    start = time.monotonic()
+    timed_out = aborted = False
+    with open(log_path, "wb") as log:
+        kwargs = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=ctx.env, cwd=str(ctx.work))
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+            if _LIBC is not None:
+                kwargs["preexec_fn"] = _die_with_parent
+        try:
+            proc = subprocess.Popen([ctx.godot] + list(argv), **kwargs)
+        except OSError as exc:
+            raise ToolFailure("cannot start Godot (%s): %s" % (ctx.godot, exc))
+        _ACTIVE.append(proc)
+        try:
+            deadline = start + timeout
+            seen_size = -1
+            while True:
+                step = max(0.01, deadline - time.monotonic())
+                try:
+                    rc = proc.wait(timeout=min(step, 0.25) if watch_start else step)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                elif watch_start:
+                    try:
+                        size = os.path.getsize(log_path)
+                        if size != seen_size and seen_size < 65536:
+                            seen_size = size
+                            with open(log_path, "rb") as peek:
+                                aborted = bool(FATAL_START_RE.search(peek.read(65536)))
+                    except OSError:
+                        pass
+                if timed_out or aborted:
+                    _kill_group(proc)
+                    rc = proc.wait()
+                    break
+        finally:
+            if proc.poll() is None:
+                _kill_group(proc)
+                proc.wait()
+            elif os.name == "posix":
+                _kill_group(proc)  # anything the engine left behind in its group
+            _ACTIVE.remove(proc)
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        os.replace(log_path, ctx.work / ("last-%s.log" % name))
+    except OSError:
+        pass
+    return EngineResult(rc, text, timed_out, time.monotonic() - start, aborted)
+
+
+# --------------------------------------------------------------------------- engine output
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+HDR_RE = re.compile(r"^(?P<user>USER )?(?P<kind>SCRIPT ERROR|SHADER ERROR|ERROR|WARNING): ?(?P<msg>.*)$")
+AT_RE = re.compile(r"^\s+at: (?P<func>.*?) ?\((?P<file>.*):(?P<line>-?\d+)\)\s*$")
+NOISE_RE = re.compile(
+    r"^(Godot Engine v|OpenGL API |Vulkan |Metal |D3D12 |--Main Shader--|\s*\d+ \| |E\s+\d+-> |"
+    r"Movie Maker mode enabled|-{8,}\s*$|Done recording movie|\d+ frames at \d+ FPS|CPU time:|GPU time:|\s*$)")
+DROP_MSG_RE = re.compile(
+    r"ObjectDB instances leaked at exit|still in use at exit|Orphan StringName|Pages in use exist at exit|"
+    r"Leaked instance|leaked at exit|Current available space on disk is low")
+
+
+class Msg:
+    __slots__ = ("kind", "user", "text", "func", "file", "line", "tag", "extra")
+
+    def __init__(self, kind, user, text, tag):
+        self.kind, self.user, self.text, self.tag = kind, user, text, tag
+        self.func, self.file, self.line, self.extra = "", "", 0, 0
+
+    @property
+    def is_error(self):
+        return self.kind != "WARNING"
+
+    def key(self):
+        return (self.kind, self.user, self.text, self.file, self.line)
+
+    def show(self, count=1):
+        head = ("USER " if self.user else "") + self.kind
+        text = " ".join(self.text.split())
+        if len(text) > 300:
+            text = text[:300] + "..."
+        loc = ""
+        if self.kind == "SHADER ERROR" and self.line:
+            loc = " [%sline %d]" % ((self.tag[4:] + " ") if self.tag.startswith("dep:") else "", self.line)
+        elif self.file.startswith(("res://", "user://")):
+            loc = " [%s:%d" % (self.file, self.line)
+            if self.func and "::" not in self.func and self.func != "(null)":
+                loc += " in %s()" % self.func
+            loc += "]"
+        return "%s%s: %s%s" % ("x%d " % count if count > 1 else "", head, text, loc)
+
+
+class EngineLog:
+    def __init__(self, text, mirror=None):
+        self.msgs, self.prints, self.fatal = [], [], []
+        text = ANSI_RE.sub("", text)
+        if mirror is not None:
+            for prefix in {str(mirror), os.path.realpath(str(mirror))}:
+                text = text.replace(prefix + "/", "res://").replace(prefix, "res://")
+        tag, cur = "", None
+        for line in text.splitlines():
+            line = line.rstrip("\r")
+            if line.startswith(MARK):
+                cur = None
+                body = line[len(MARK):]
+                if body.startswith("BEGIN "):
+                    tag = body[6:]
+                elif body.startswith("END "):
+                    tag = ""
+                elif body.startswith("FATAL "):
+                    self.fatal.append(body[6:])
+                continue
+            head = HDR_RE.match(line)
+            if head:
+                cur = Msg(head.group("kind"), bool(head.group("user")), head.group("msg"), tag)
+                if not DROP_MSG_RE.search(cur.text):
+                    self.msgs.append(cur)
+                continue
+            if cur is not None:
+                at = AT_RE.match(line)
+                if at:
+                    cur.func, cur.file, cur.line = at.group("func"), at.group("file"), int(at.group("line"))
+                    cur = None
+                    continue
+                if cur.extra < 6 and line.strip():
+                    cur.extra += 1
+                    cur.text += "\n" + line
+                    continue
+                cur = None
+            if not NOISE_RE.match(line):
+                self.prints.append(line)
+
+    def script_errors(self):
+        """Compile errors as {res path: [(line, message)]}, in order, without repeats."""
+        out = {}
+        for msg in self.msgs:
+            if msg.kind != "SCRIPT ERROR" or not msg.file.startswith("res://"):
+                continue
+            if msg.func != "GDScript::reload" and not msg.text.startswith(("Parse Error", "Compile Error")):
+                continue
+            item = (msg.line, " ".join(msg.text.split()))
+            if item not in out.setdefault(msg.file, []):
+                out[msg.file].append(item)
+        return out
+
+
+def project_load_error(log):
+    """The engine's own message when it could not read project.godot, or ''."""
+    for msg in log.msgs:
+        if msg.func.startswith("_load_settings") or ("project.godot" in msg.text and
+                                                      ("Error parsing" in msg.text or "Couldn't load file" in msg.text)):
+            return " ".join(msg.text.split())
+    return ""
+
+
+def dedupe(msgs):
+    """[(msg, count)] keeping first-seen order."""
+    seen, order = {}, []
+    for msg in msgs:
+        key = msg.key()
+        if key in seen:
+            seen[key][1] += 1
+        else:
+            seen[key] = [msg, 1]
+            order.append(key)
+    return [tuple(seen[key]) for key in order]
+
+
+def is_compile_noise(msg):
+    """Engine lines that only repeat a script compile error already listed as path:line."""
+    if msg.kind == "SCRIPT ERROR" and (msg.func == "GDScript::reload" or msg.text.startswith(("Parse Error", "Compile Error"))):
+        return True
+    return msg.kind == "ERROR" and msg.text.startswith("Failed to load script")
+
+
+# --------------------------------------------------------------------------- context, copy, import
+
+class Ctx:
+    def __init__(self, args, need_project=True):
+        self.args = args
+        self.godot = find_godot()
+        self.root = Path(os.environ.get("KAPPA_SCRATCH") or "/tmp/kappa") / "gdcheck"
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ToolFailure("cannot create scratch directory %s: %s" % (self.root, exc))
+        self.env = dict(os.environ)
+        for var, sub in (("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache")):
+            path = self.root / "home" / sub
+            path.mkdir(parents=True, exist_ok=True)
+            self.env[var] = str(path)
+        self.timeout = float(getattr(args, "timeout", None) or os.environ.get("GDCHECK_TIMEOUT") or 0)
+        self.notes = []
+        self.broken_project = ""
+        self.files = {}
+        self.project = self.mirror = None
+        self.work = self.root / "doc"
+        self._lock = None
+        if need_project:
+            self.project = find_project(getattr(args, "project", None))
+            digest = hashlib.sha1(str(self.project).encode()).hexdigest()[:12]
+            self.work = self.root / ("p-" + digest)
+            self.mirror = self.work / "project"
+            self.work.mkdir(parents=True, exist_ok=True)
+
+    def limit(self, default):
+        return self.timeout if self.timeout > 0 else default
+
+    def lock(self, wait=600.0):
+        if fcntl is None or self._lock is not None:
+            return
+        handle = open(self.work / "lock", "w")
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise ToolFailure("another gdcheck has been using this project for over %d s" % wait)
+                time.sleep(0.1)
+        self._lock = handle
+
+    def res(self, rel):
+        return "res://" + rel
+
+    def check_project_loaded(self, log):
+        """Record, once, that the engine could not read project.godot."""
+        problem = project_load_error(log)
+        if problem and not self.broken_project:
+            self.broken_project = problem
+            self.notes.insert(0, "PROBLEM: the engine could not load project.godot and ran with default settings, so the rest "
+                                 "of this report is unreliable until that is fixed: " + problem)
+
+
+def find_godot():
+    exe = os.environ.get("GODOT_EXEC_PATH")
+    if exe:
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+        found = shutil.which(exe)
+        if found:
+            return found
+        raise ToolFailure("GODOT_EXEC_PATH is %r, which is not an executable file" % exe)
+    found = shutil.which("godot")
+    if found:
+        return found
+    raise ToolFailure("Godot not found: set GODOT_EXEC_PATH or put `godot` on PATH")
+
+
+def find_project(start):
+    cur = Path(start or os.getcwd()).resolve()
+    for cand in [cur] + list(cur.parents):
+        if (cand / "project.godot").is_file():
+            return cand
+    raise ToolFailure("no project.godot in %s or above it; run gdcheck inside the project or pass -C DIR" % cur)
+
+
+def _file_hash(path):
+    digest = hashlib.sha1()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sync_copy(ctx, state):
+    """Bring the private copy up to date with the project. Reads the project, writes only scratch."""
+    old = state.get("files", {})
+    new = {}
+    project, mirror = str(ctx.project), str(ctx.mirror)
+    for top, dirs, names in os.walk(project):
+        rel_top = os.path.relpath(top, project)
+        if rel_top == ".":
+            rel_top = ""
+            dirs[:] = [d for d in dirs if d not in SKIP_TOP_DIRS]
+        dirs.sort()
+        for name in sorted(names):
+            src = os.path.join(top, name)
+            rel = (rel_top + "/" + name) if rel_top else name
+            rel = rel.replace(os.sep, "/")
+            try:
+                info = os.stat(src)
+            except OSError:
+                continue
+            if not os.path.isfile(src):
+                continue
+            entry = {"s": info.st_size, "m": info.st_mtime_ns, "h": None}
+            try:
+                if info.st_size <= SMALL_FILE:
+                    entry["h"] = _file_hash(src)
+            except OSError:
+                continue
+            new[rel] = entry
+            dst = os.path.join(mirror, rel)
+            before = old.get(rel)
+            same = (before is not None and before.get("s") == entry["s"] and os.path.isfile(dst)
+                    and (before.get("h") == entry["h"] if entry["h"] is not None else before.get("m") == entry["m"]))
+            if not same:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+    # Remove what the project no longer has. Files the engine generated next to a live source
+    # (x.gd.uid, x.png.import) stay, so the copy does not need a fresh import every time.
+    for top, dirs, names in os.walk(mirror, topdown=False):
+        rel_top = os.path.relpath(top, mirror).replace(os.sep, "/")
+        if rel_top == ".godot" or rel_top.startswith(".godot/"):
+            continue
+        rel_top = "" if rel_top == "." else rel_top
+        for name in names:
+            rel = (rel_top + "/" + name) if rel_top else name
+            if rel in new:
+                continue
+            generated = any(rel.endswith(suffix) and rel[: -len(suffix)] in new and rel not in old
+                            for suffix in (".uid", ".import"))
+            if not generated:
+                try:
+                    os.remove(os.path.join(top, name))
+                except OSError:
+                    pass
+        if rel_top and not os.listdir(top):
+            try:
+                os.rmdir(top)
+            except OSError:
+                pass
+    os.makedirs(mirror, exist_ok=True)
+    state["files"] = new
+    ctx.files = new
+
+
+GD_SIG_RE = re.compile(rb"^(?:class_name|extends|@tool|@icon|@abstract)\b[^\n]*", re.M)
+UID_RE = re.compile(rb'uid="(uid://[^"]+)"')
+NO_IMPORT_EXTS = {".gdshader", ".gdshaderinc", ".md", ".txt", ".json"}
+
+
+def import_signature(ctx):
+    """Changes only when something the editor scan caches may have changed: asset files, the
+    set of files, class_name/extends lines of scripts, and resource UIDs. Ordinary edits to
+    scripts and scenes leave it alone, so they do not trigger a re-import."""
+    digest = hashlib.sha1()
+    for rel in sorted(ctx.files):
+        entry = ctx.files[rel]
+        ext = os.path.splitext(rel)[1].lower()
+        part = b""
+        try:
+            if ext == ".gd":
+                part = b"\n".join(GD_SIG_RE.findall((ctx.project / rel).read_bytes()))
+            elif ext in (".tscn", ".tres"):
+                with open(ctx.project / rel, "rb") as handle:
+                    found = UID_RE.search(handle.readline(2000))
+                part = found.group(1) if found else b""
+            elif ext not in NO_IMPORT_EXTS:
+                part = ("%s:%s" % (entry["s"], entry["h"] or entry["m"])).encode()
+        except OSError:
+            part = b"?"
+        digest.update(rel.encode() + b"\0" + part + b"\0")
+    return digest.hexdigest()
+
+
+def prepare(ctx, need_import=True):
+    """Lock, refresh the private copy and, when needed, let the editor import it."""
+    ctx.lock()
+    state_path = ctx.work / "state.json"
+    state = {}
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("project") != str(ctx.project) or state.get("v") != 1:
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    if not state and ctx.mirror.exists():
+        shutil.rmtree(ctx.mirror, ignore_errors=True)
+    state.update({"v": 1, "project": str(ctx.project)})
+    try:
+        sync_copy(ctx, state)
+    except OSError as exc:
+        raise ToolFailure("cannot copy the project to scratch (%s): %s" % (ctx.mirror, exc))
+    if need_import:
+        signature = import_signature(ctx)
+        missing = "textures, audio and class_name lookups may be missing below"
+        if state.get("import") == signature and (ctx.mirror / ".godot").is_dir():
+            pass
+        elif state.get("import_failed") == signature:
+            # One failed attempt per project state: never spend the time limit twice.
+            if state.get("broken_project"):
+                ctx.broken_project = state["broken_project"]
+                ctx.notes.insert(0, "PROBLEM: the engine could not load project.godot and ran with default settings, so the "
+                                    "rest of this report is unreliable until that is fixed: " + ctx.broken_project)
+            else:
+                ctx.notes.append("note: asset import failed earlier for this state of the project and was not retried; " + missing)
+        else:
+            heavy = sum(entry["s"] for rel, entry in ctx.files.items()
+                        if os.path.splitext(rel)[1].lower() not in (".gd", ".tscn", ".tres", ".import", ".uid"))
+            limit = ctx.limit(min(IMPORT_TIMEOUT, 60.0 + 3.0 * heavy / 1e6 + 0.05 * len(ctx.files)))
+            result = run_engine(ctx, ["--headless", "--path", str(ctx.mirror), "--import"], limit, "import", watch_start=True)
+            if result.aborted:
+                ctx.check_project_loaded(EngineLog(result.text, ctx.mirror))
+                if not ctx.broken_project:
+                    ctx.notes.append("note: the engine refused to open the project for import; " + missing)
+                state["import_failed"] = signature
+                state["broken_project"] = ctx.broken_project
+            elif result.timed_out:
+                ctx.notes.append("note: asset import did not finish in %d s and was stopped; %s" % (result.secs, missing))
+                state["import_failed"] = signature
+            elif result.rc != 0:
+                ctx.notes.append("note: asset import exited with code %s; %s" % (result.rc, missing))
+                state["import_failed"] = signature
+            else:
+                state["import"] = signature
+                state.pop("import_failed", None)
+                state.pop("broken_project", None)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def uid_map(ctx):
+    """uid://... -> res:// path, read straight from the project files."""
+    out = {}
+    for rel in ctx.files:
+        ext = os.path.splitext(rel)[1].lower()
+        try:
+            if ext in (".tscn", ".tres"):
+                with open(ctx.project / rel, "rb") as handle:
+                    found = UID_RE.search(handle.readline(2000))
+                if found:
+                    out[found.group(1).decode()] = ctx.res(rel)
+            elif ext == ".uid":
+                out[(ctx.project / rel).read_text(encoding="utf-8", errors="replace").strip()] = ctx.res(rel[:-4])
+            elif ext == ".import":
+                found = UID_RE.search((ctx.project / rel).read_bytes())
+                if found:
+                    out[found.group(1).decode()] = ctx.res(rel[:-7])
+        except OSError:
+            pass
+    return out
+
+
+def run_helper(ctx, request, timeout, name, extra=(), project_dir=None):
+    """Run the GDScript helper; returns (result dict or None, EngineResult, EngineLog)."""
+    if not HELPER.is_file():
+        raise ToolFailure("helper script is missing: %s" % HELPER)
+    stamp = "%d-%d" % (os.getpid(), int(time.time() * 1000) % 100000000)
+    req_path = ctx.work / ("req-%s.json" % stamp)
+    out_path = ctx.work / ("out-%s.json" % stamp)
+    request = dict(request, out=str(out_path))
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    req_path.write_text(json.dumps(request), encoding="utf-8")
+    argv = ["--headless", "--path", str(project_dir or ctx.mirror), "--script", str(HELPER)]
+    argv += list(extra) + ["--", str(req_path)]
+    try:
+        result = run_engine(ctx, argv, timeout, name)
+        data = None
+        try:
+            data = json.loads(out_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            data = None
+    finally:
+        for path in (req_path, out_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    log = EngineLog(result.text, ctx.mirror)
+    ctx.check_project_loaded(log)
+    return data, result, log
+
+
+def broken_project_report(ctx, what):
+    """Report for commands that cannot say anything true about a project whose project.godot did not load."""
+    lines = ["%s: not done, because the engine could not load project.godot: %s" % (what, ctx.broken_project),
+             "With an unreadable project.godot the engine starts its own Project Manager instead of the game, so a tree "
+             "or picture taken now would not be of this project. Fix project.godot first (`gdcheck project` shows what "
+             "still parses)."]
+    ctx.notes = [note for note in ctx.notes if not note.startswith("PROBLEM: the engine could not load project.godot")]
+    emit(ctx, [(lines, None)], "--max-chars N")
+    return EXIT_PROBLEMS
+
+
+def helper_failure(result, log, what):
+    """Explain a run that produced no result."""
+    if result.timed_out:
+        reason = "the engine did not finish within %d s and was killed" % result.secs
+    else:
+        reason = "the engine exited with code %s without a result" % result.rc
+    detail = [msg.show(count) for msg, count in dedupe([m for m in log.msgs if m.is_error])[:6]]
+    detail += ["helper: " + line for line in log.fatal]
+    text = "%s: %s" % (what, reason)
+    if detail:
+        text += "\n  " + "\n  ".join(detail)
+    return text
+
+
+# --------------------------------------------------------------------------- output
+
+_FLAGS = {"problem": False}  # set when a report carried a problem its command did not count
+
+
+def assemble(parts, limit, hint):
+    """parts: [(lines, priority)]. priority None = never shortened; lower numbers are cut first."""
+    def size(lines):
+        return sum(len(line) + 1 for line in lines)
+
+    total = sum(size(lines) for lines, _ in parts)
+    if limit <= 0 or total <= limit:
+        return "\n".join(line for lines, _ in parts for line in lines)
+    over = total - limit + 130
+    cut = 0
+    for index in sorted((i for i, part in enumerate(parts) if part[1] is not None), key=lambda i: parts[i][1]):
+        lines = parts[index][0]
+        removed = 0
+        while over > 0 and len(lines) > 6:
+            over -= len(lines.pop()) + 1
+            removed += 1
+        if removed:
+            lines.append("  ... (%d more lines cut here)" % removed)
+            cut += removed
+        if over <= 0:
+            break
+    text = "\n".join(line for lines, _ in parts for line in lines)
+    if len(text) > limit + 400:
+        text = text[:limit].rsplit("\n", 1)[0]
+    return text + "\n[cut: %d of %d chars shown, %d lines dropped; narrow with %s, or --max-chars 0 for everything]" % (
+        len(text), total, cut, hint)
+
+
+def emit(ctx, parts, hint):
+    limit = getattr(ctx.args, "max_chars", None)
+    limit = DEFAULT_MAX_CHARS if limit is None else limit
+    if ctx.notes:
+        parts = [(list(ctx.notes), None)] + parts
+    print(assemble(parts, limit, hint))
+    if ctx.broken_project:
+        _FLAGS["problem"] = True
+
+
+def capped(items, limit, more="more"):
+    items = list(items)
+    if len(items) <= limit:
+        return items
+    return items[:limit] + ["(+%d %s)" % (len(items) - limit, more)]
+
+
+def engine_sections(log, title, skip=lambda msg: False, limit=12, tags=None):
+    """Lines for the engine's own errors and warnings, de-duplicated with counts."""
+    picked = [m for m in log.msgs if not skip(m) and (tags is None or m.tag in tags)]
+    errors = dedupe([m for m in picked if m.is_error])
+    warnings = dedupe([m for m in picked if not m.is_error])
+    lines = []
+    if errors:
+        lines.append("%s ERRORS (%d unique, %d total)" % (title, len(errors), sum(c for _, c in errors)))
+        lines += capped(["- " + msg.show(count) for msg, count in errors], limit, "more unique errors")
+    if warnings:
+        lines.append("%s WARNINGS (%d unique, %d total)" % (title, len(warnings), sum(c for _, c in warnings)))
+        lines += capped(["- " + msg.show(count) for msg, count in warnings], max(4, limit // 2), "more unique warnings")
+    return lines, bool(errors)
+
+
+# --------------------------------------------------------------------------- shared helpers
+
+def to_res(ctx, arg):
+    """Turn res://x, a path relative to the current directory, or an absolute path into res://x."""
+    if arg.startswith("res://"):
+        rel = arg[6:]
+    elif arg.startswith("uid://"):
+        return uid_map(ctx).get(arg, arg)
+    else:
+        path = Path(arg)
+        if not path.is_absolute():
+            path = Path(os.getcwd()) / path
+        try:
+            rel = str(Path(os.path.normpath(str(path))).resolve().relative_to(ctx.project))
+        except (ValueError, OSError):
+            rel = arg
+    rel = rel.replace(os.sep, "/").lstrip("/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if rel not in ctx.files and arg.replace(os.sep, "/").lstrip("./") in ctx.files:
+        rel = arg.replace(os.sep, "/").lstrip("./")
+    return "res://" + rel
+
+
+def require_file(ctx, res_path, kinds):
+    rel = res_path[6:] if res_path.startswith("res://") else res_path
+    if rel in ctx.files:
+        return
+    pool = [r for r in ctx.files if r.lower().endswith(kinds)]
+    names = {os.path.basename(r): r for r in pool}
+    close = [names[n] for n in difflib.get_close_matches(os.path.basename(rel), list(names), n=3, cutoff=0.5)]
+    close += [r for r in difflib.get_close_matches(rel, pool, n=3, cutoff=0.6) if r not in close]
+    hint = ("; closest: " + ", ".join("res://" + r for r in close[:4])) if close else ""
+    raise ToolFailure("no such file in the project: %s%s" % (res_path, hint))
+
+
+def main_scene_setting(ctx):
+    """run/main_scene exactly as written in project.godot, or ''."""
+    try:
+        text = (ctx.project / "project.godot").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+        elif section == "application" and line.startswith("run/main_scene"):
+            found = re.match(r'run/main_scene\s*=\s*"([^"]*)"', line)
+            return found.group(1) if found else ""
+    return ""
+
+
+def pick_scene(ctx, arg):
+    """The scene to use as a res:// path, or raise with a clear reason."""
+    if arg:
+        scene = to_res(ctx, arg)
+        require_file(ctx, scene, SCENE_EXTS + (".tres", ".res"))
+        return scene
+    setting = main_scene_setting(ctx)
+    if not setting:
+        raise ToolFailure("project.godot sets no main scene (application/run/main_scene); name a scene explicitly")
+    scene = uid_map(ctx).get(setting, setting) if setting.startswith("uid://") else setting
+    if scene.startswith("uid://"):
+        raise ToolFailure("the main scene is %s, but no file in the project has that uid" % setting)
+    require_file(ctx, scene, SCENE_EXTS)
+    return scene
+
+
+# --------------------------------------------------------------------------- project
+
+def cmd_project(args):
+    ctx = Ctx(args)
+    prepare(ctx, need_import=False)
+    data, result, log = run_helper(ctx, {"mode": "project"}, ctx.limit(45), "project")
+    problems = []
+    if data is None:
+        if not result.timed_out and any("project data" in m.text or "project.godot" in m.text for m in log.msgs):
+            lines = ["PROJECT at %s" % ctx.project, "The engine could not load project.godot:"]
+            lines += ["- " + msg.show(count) for msg, count in dedupe(log.msgs)[:8]]
+            emit(ctx, [(lines, None)], "--max-chars N")
+            return EXIT_PROBLEMS
+        raise ToolFailure(helper_failure(result, log, "project"))
+    sections = data.get("sections", {})
+
+    def value(section, key, default=""):
+        for entry in sections.get(section, []):
+            if entry["k"] == key:
+                return entry.get("s", entry["v"])
+        return default
+
+    uids = uid_map(ctx)
+    head = ['PROJECT "%s" at %s' % (value("application", "config/name", "(no name)"), ctx.project)]
+    features = ", ".join(re.findall(r'"([^"]*)"', value("application", "config/features")))
+    head.append("engine: Godot %s; project.godot features: %s" % (data.get("engine", "?"), features or "(none)"))
+    saved = re.search(r"\b(\d+)\.(\d+)\b", features)
+    running = re.match(r"(\d+)\.(\d+)", data.get("engine", ""))
+    if saved and running and (int(saved.group(1)), int(saved.group(2))) > (int(running.group(1)), int(running.group(2))):
+        head.append("note: the project was last saved by Godot %s.%s, newer than this engine; properties only that version knows are ignored on load"
+                    % (saved.group(1), saved.group(2)))
+    if data.get("load_error"):
+        problems.append("project.godot did not parse cleanly (ConfigFile error %s)" % data["load_error"])
+
+    main = value("application", "run/main_scene")
+    if not main:
+        head.append("main scene: (not set)")
+    else:
+        shown = main
+        target = main
+        if main.startswith("uid://"):
+            target = uids.get(main, "")
+            shown = "%s -> %s" % (main, target or "?")
+            if not target:
+                problems.append("main scene %s: no file in the project has this uid" % main)
+        if target and target[6:] not in ctx.files:
+            problems.append("main scene %s does not exist" % target)
+        head.append("main scene: " + shown)
+
+    autoloads = []
+    for entry in sections.get("autoload", []):
+        raw = entry.get("s", entry["v"])
+        path = raw.lstrip("*")
+        target = uids.get(path, path) if path.startswith("uid://") else path
+        text = "%s=%s" % (entry["k"], target)
+        if not raw.startswith("*"):
+            text += " (not a global singleton)"
+        if target.startswith("res://") and target[6:] not in ctx.files:
+            text += " (MISSING)"
+            problems.append("autoload %s points to %s, which does not exist" % (entry["k"], target))
+        autoloads.append(text)
+    head.append("autoloads: " + ("; ".join(autoloads) if autoloads else "(none)"))
+
+    inputs = []
+    for action in data.get("inputs", []):
+        events = [re.sub(r" \((?!Physical\))[^)]*\)", "", event)[:48] for event in action.get("events", [])]
+        text = "%s=[%s]" % (action["name"], ", ".join(events))
+        if action.get("deadzone") not in ("", "0.5"):
+            text += " deadzone=%s" % action["deadzone"]
+        inputs.append(text)
+    head.append("input actions (non-default): " + ("; ".join(capped(inputs, 40)) if inputs else "(none)"))
+
+    layers = {}
+    for entry in sections.get("layer_names", []):
+        group, _, layer = entry["k"].partition("/layer_")
+        layers.setdefault(group, []).append("%s=%s" % (layer, entry.get("s", entry["v"])))
+    for group in sorted(layers):
+        head.append("layer names %s: %s" % (group, ", ".join(layers[group])))
+
+    eff = data.get("effective", {})
+    display = "display: viewport %sx%s, stretch mode=%s aspect=%s, renderer=%s, physics ticks/s=%s" % (
+        eff.get("viewport_width"), eff.get("viewport_height"), eff.get("stretch_mode"), eff.get("stretch_aspect"),
+        eff.get("rendering_method"), eff.get("physics_ticks"))
+    head.append(display)
+
+    shown_already = {("application", "config/name"), ("application", "run/main_scene"), ("application", "config/features")}
+    settings = []
+    for section in sections:
+        if section in ("autoload", "layer_names", ""):
+            continue
+        for entry in sections[section]:
+            if (section, entry["k"]) in shown_already:
+                continue
+            text = "  %s/%s=%s" % (section, entry["k"], entry["v"])
+            settings.append(text if len(text) <= 130 else text[:130] + "...")
+    body = []
+    if settings:
+        body.append("other settings stored in project.godot:")
+        body += capped(settings, 30, "more settings")
+
+    files = sorted(ctx.files)
+    scenes = [ctx.res(r) for r in files if r.lower().endswith(SCENE_EXTS)]
+    scripts = [ctx.res(r) for r in files if r.lower().endswith((".gd", ".cs"))]
+    listing = ["scenes (%d):" % len(scenes)] + ["  " + s for s in capped(scenes, 40, "more scenes")]
+    listing += ["scripts (%d):" % len(scripts)] + ["  " + s for s in capped(scripts, 40, "more scripts")]
+    others = {}
+    for rel in files:
+        ext = os.path.splitext(rel)[1].lower() or "(no ext)"
+        if ext not in SCENE_EXTS + (".gd", ".cs", ".import", ".uid") and rel != "project.godot":
+            others[ext] = others.get(ext, 0) + 1
+    if others:
+        listing.append("other files: " + ", ".join("%d %s" % (n, ext) for ext, n in sorted(others.items(), key=lambda kv: (-kv[1], kv[0]))))
+    small = [ctx.res(r) for r in files if r.lower().endswith((".tres", ".gdshader", ".gdshaderinc"))]
+    if small:
+        listing.append("resources and shaders: " + ", ".join(capped(small, 20)))
+    tail = []
+    if problems:
+        tail = ["PROBLEMS (%d)" % len(problems)] + ["- " + p for p in problems]
+    emit(ctx, [(head, None), (body, 1), (listing, 2), (tail, None)], "--max-chars N")
+    return EXIT_PROBLEMS if problems else EXIT_OK
+
+
+# --------------------------------------------------------------------------- scene
+
+WARNING_ORDER = {"load": 0, "script": 1, "class": 2, "dup": 3, "prop": 4, "export": 5, "conn": 6, "config": 7}
+
+
+def cmd_scene(args):
+    ctx = Ctx(args)
+    prepare(ctx)
+    scene = pick_scene(ctx, args.scene)
+    focused = bool(args.path)
+    request = {"mode": "scene", "scene": scene, "all_props": bool(args.all_props),
+               "detail": 1 if (focused or args.all_props) else 0}
+    data, result, log = run_helper(ctx, request, ctx.limit(60), "scene")
+    if data is None:
+        raise ToolFailure(helper_failure(result, log, "scene %s" % scene))
+
+    script_errors = log.script_errors()
+    warnings = []  # (order, node path, text)
+    missing_paths = set()
+    for item in data.get("missing", []):
+        missing_paths.add(item["path"])
+        warnings.append((WARNING_ORDER["load"], "", "resource %s %s (referenced by %s)" % (item["path"], item["why"], item["by"])))
+    listed_scripts = set()
+    for path, node_path in data.get("broken", {}).items():
+        listed_scripts.add(path)
+        errors = script_errors.get(path, [])
+        if not errors:
+            warnings.append((WARNING_ORDER["script"], "", "script %s failed to compile (used by node %s)" % (path, node_path)))
+        for line, text in errors[:6]:
+            warnings.append((WARNING_ORDER["script"], "", "%s:%d: %s" % (path, line, text)))
+    for path, errors in script_errors.items():
+        if path not in listed_scripts:
+            for line, text in errors[:6]:
+                warnings.append((WARNING_ORDER["script"], "", "%s:%d: %s" % (path, line, text)))
+
+    shader_seen = set()
+    for msg in log.msgs:
+        if msg.kind == "SHADER ERROR" and msg.tag.startswith("dep:") and (msg.text, msg.line) not in shader_seen:
+            shader_seen.add((msg.text, msg.line))
+            warnings.append((WARNING_ORDER["script"], "", "%s:%d: shader error: %s" % (msg.tag[4:], msg.line, " ".join(msg.text.split()))))
+
+    def covered(msg):
+        if is_compile_noise(msg):
+            return True
+        if msg.kind == "SHADER ERROR" and (msg.text, msg.line) in shader_seen:
+            return True
+        if shader_seen and msg.text.startswith("Shader compilation failed"):
+            return True
+        if any(path in msg.text for path in missing_paths):
+            return True
+        return "Cannot get class" in msg.text or "A placeholder will be created instead" in msg.text
+
+    if data.get("error"):
+        reasons = {"load_failed": "the engine could not load this file",
+                   "empty_scene": "the scene file contains no nodes",
+                   "instantiate_failed": "the engine loaded the file but could not instantiate the scene"}
+        head = ["SCENE %s: %s" % (scene, reasons.get(data["error"], data["error"]))]
+        lines = ["- " + text for _, _, text in sorted(warnings)]
+        engine, _ = engine_sections(log, "ENGINE", skip=covered)
+        emit(ctx, [(head, None), (lines, 2), (engine, 1)], "--max-chars N")
+        return EXIT_PROBLEMS
+
+    if "resource" in data:
+        info = data["resource"]
+        head = ["RESOURCE %s: %s (not a scene; its non-default properties follow)" % (scene, info["class"])]
+        body = ["  " + field for field in info.get("fields", [])] or ["  (all properties are at their defaults)"]
+        tail = ["WARNINGS (%d)" % len(warnings)] + ["- " + text for _, _, text in sorted(warnings)] if warnings else ["WARNINGS: none"]
+        engine, engine_errors = engine_sections(log, "ENGINE", skip=covered)
+        emit(ctx, [(head, None), (body, 1), (tail, None), (engine, 2)], "--max-chars N")
+        return EXIT_PROBLEMS if (warnings or engine_errors) else EXIT_OK
+
+    nodes = data.get("nodes", [])
+    root_name = data.get("root_name", "")
+
+    def label(path):
+        return root_name if path == "." else path
+
+    # Warnings that repeat inside several instances of one sub-scene are shown once.
+    seen_inner = {}
+    for item in data.get("warnings", []):
+        key = (item.get("o"), item["m"]) if item.get("o") else None
+        if key and key in seen_inner:
+            seen_inner[key][0] += 1
+            continue
+        entry = [1, WARNING_ORDER.get(item["k"], 9), item["p"], item["m"]]
+        if key:
+            seen_inner[key] = entry
+        warnings.append(entry)
+    flat = []
+    for entry in warnings:
+        if isinstance(entry, list):
+            count, order, path, text = entry
+            if count > 1:
+                text += " (and in %d more instances of the same scene)" % (count - 1)
+            flat.append((order, path, text))
+        else:
+            flat.append(entry)
+
+    # Which part of the tree to print.
+    start, base_depth = 0, 0
+    if focused:
+        want = args.path.strip()
+        if want.startswith("/root/"):
+            want = want[6:]
+        want = want.rstrip("/") or "."
+        if want.startswith("./"):
+            want = want[2:]
+        paths = [node["p"] for node in nodes]
+        if want not in paths:
+            if want == root_name:
+                want = "."
+            elif want.startswith(root_name + "/") and want[len(root_name) + 1:] in paths:
+                want = want[len(root_name) + 1:]
+            elif want.startswith("%"):
+                unique = [node["p"] for node in nodes if node.get("u") and node["n"] == want[1:]]
+                want = unique[0] if unique else want
+        if want not in paths:
+            names = {}
+            for node in nodes:
+                names.setdefault(node["n"], node["p"])
+            close = difflib.get_close_matches(want, paths, n=4, cutoff=0.5)
+            close += [names[n] for n in difflib.get_close_matches(want.rsplit("/", 1)[-1], list(names), n=3, cutoff=0.6)
+                      if names[n] not in close]
+            lines = ["SCENE %s: no node at path \"%s\" (paths are relative to the root node \"%s\")" % (scene, args.path, root_name)]
+            if close:
+                lines.append("closest: " + ", ".join(close[:5]))
+            lines.append("top-level nodes: " + ", ".join(capped([n["n"] for n in nodes if n["d"] == 1], 30)))
+            emit(ctx, [(lines, None)], "--max-chars N")
+            return EXIT_PROBLEMS
+        start = paths.index(want)
+        base_depth = nodes[start]["d"]
+    end = start + 1
+    while end < len(nodes) and nodes[end]["d"] > base_depth:
+        end += 1
+    subtree = nodes[start:end]
+
+    # Nodes that live inside an instanced sub-scene are folded unless this file touches them.
+    expand = bool(args.expand) or (focused and (subtree[0].get("in") or subtree[0].get("i")))
+    keep = [False] * len(subtree)
+    for index in range(len(subtree) - 1, -1, -1):
+        node = subtree[index]
+        if expand or not node.get("in") or node.get("st") or keep[index]:
+            keep[index] = True
+        if keep[index] and node.get("in") and not expand:
+            # keep the ancestors so the path stays readable
+            depth = node["d"]
+            for back in range(index - 1, -1, -1):
+                if subtree[back]["d"] < depth:
+                    keep[back] = True
+                    depth = subtree[back]["d"]
+                    if not subtree[back].get("in"):
+                        break
+    max_depth = args.depth if args.depth is not None and args.depth >= 0 else None
+    tree = []
+    shown = [keep[i] and (max_depth is None or subtree[i]["d"] - base_depth <= max_depth) for i in range(len(subtree))]
+    hidden_under = [0] * len(subtree)  # folded nodes, counted on their nearest printed ancestor
+    stack = []
+    for index, node in enumerate(subtree):
+        while stack and subtree[stack[-1]]["d"] >= node["d"]:
+            stack.pop()
+        if shown[index]:
+            stack.append(index)
+        elif stack:
+            hidden_under[stack[-1]] += 1
+    hidden_total = len(subtree) - sum(shown)
+    for index, node in enumerate(subtree):
+        if not shown[index]:
+            continue
+        rel_depth = node["d"] - base_depth
+        hidden = hidden_under[index]
+        pad = "  " * rel_depth
+        line = "%s%s%s (%s)" % (pad, "%" if node.get("u") else "", node["n"], node["c"])
+        if index == 0 and start == 0 and data.get("inherits"):
+            line += " inherits=%s" % data["inherits"]
+        if node.get("i"):
+            line += " instance=%s" % node["i"]
+        if node.get("s"):
+            line += " script=%s" % node["s"]
+            if node.get("sc"):
+                line += " class_name=%s" % node["sc"]
+        if node.get("g"):
+            line += " groups=[%s]" % ", ".join(node["g"])
+        if node.get("rt"):
+            line += " [added by a script's _init]"
+        if hidden:
+            line += " [+%d nodes not shown]" % hidden
+        tree.append(line)
+        for name, text in node.get("props", []):
+            tree.append("%s    %s = %s" % (pad, name, text))
+        for text in node.get("conns", []):
+            tree.append("%s    signal: %s" % (pad, text))
+
+    inside = sum(1 for node in nodes if node.get("in"))
+    head = ["SCENE %s: %d nodes%s" % (scene, len(nodes), (", %d of them inside instanced scenes" % inside) if inside else "")]
+    head.append("mode: loaded from disk and instantiated outside the tree; scripts' _init() ran; _ready() and _enter_tree() did not run, for the scene or for autoloads")
+    if args.all_props:
+        head.append("properties: every value that differs from the class default (as loaded)")
+    else:
+        head.append("properties: the values stored in this scene file (--all-props shows every non-default value)")
+    if focused:
+        head.append("showing the subtree at \"%s\"" % label(subtree[0]["p"]))
+    if hidden_total and not expand:
+        head.append("folded: %d nodes inside instanced scenes or below --depth; use --path <node> or --expand" % hidden_total)
+    if expand and not args.all_props and any(node.get("in") for node in subtree):
+        head.append("nodes inside an instance= scene list no properties here, because those are stored in that scene's own file; "
+                    "add --all-props or inspect that file")
+
+    if focused:
+        prefix = subtree[0]["p"]
+        local = [w for w in flat if not w[1] or prefix == "." or w[1] == prefix or w[1].startswith(prefix + "/")]
+        elsewhere = len(flat) - len(local)
+    else:
+        local, elsewhere = flat, 0
+    local.sort(key=lambda w: w[0])
+    tail = []
+    if local:
+        tail.append("WARNINGS (%d)" % len(local))
+        tail += capped(["- %s%s" % ((label(path) + ": ") if path else "", text) for _, path, text in local], 40, "more warnings")
+    else:
+        tail.append("WARNINGS: none")
+    if elsewhere:
+        tail.append("(%d more warnings elsewhere in this scene; run without --path to see them)" % elsewhere)
+    engine, engine_errors = engine_sections(log, "ENGINE OUTPUT WHILE LOADING:", skip=covered, limit=10)
+    emit(ctx, [(head, None), (tree, 1), (tail, 3), (engine, 2)], "--path NodePath or --depth N")
+    return EXIT_PROBLEMS if (flat or engine_errors) else EXIT_OK
+
+
+# --------------------------------------------------------------------------- scripts
+
+def cmd_scripts(args):
+    ctx = Ctx(args)
+    prepare(ctx)
+    wanted = []
+    if args.paths:
+        for arg in args.paths:
+            res_path = to_res(ctx, arg)
+            rel = res_path[6:].rstrip("/")
+            if rel in ctx.files:
+                wanted.append(rel)
+                continue
+            inside = [r for r in sorted(ctx.files) if rel in ("", ".") or r.startswith(rel + "/")]
+            if not inside:
+                require_file(ctx, res_path, (".gd", ".gdshader"))
+            wanted += inside
+    else:
+        wanted = sorted(ctx.files)
+    scripts = [r for r in wanted if r.lower().endswith(".gd")]
+    shaders = [r for r in wanted if r.lower().endswith(".gdshader")]
+    other_langs = sum(1 for r in wanted if r.lower().endswith(".cs"))
+    request = {"mode": "scripts", "paths": [ctx.res(r) for r in scripts + shaders]}
+    data, result, log = run_helper(ctx, request, ctx.limit(min(600.0, 60.0 + 0.5 * len(scripts))), "scripts")
+    if data is None:
+        raise ToolFailure(helper_failure(result, log, "scripts"))
+    status = {item["path"]: item["status"] for item in data.get("results", [])}
+    errors = log.script_errors()
+    lines = []
+    bad_scripts = set()
+    for path in sorted(set(errors) | {ctx.res(r) for r in scripts}):
+        found = errors.get(path, [])
+        requested = path[6:] in scripts
+        if found:
+            bad_scripts.add(path)
+            for line, text in found:
+                lines.append("%s:%d: %s" % (path, line, text))
+        elif requested and status.get(path) != "ok":
+            bad_scripts.add(path)
+            lines.append("%s:1: failed to compile (the engine gave no message)" % path)
+    bad_requested = sum(1 for r in scripts if ctx.res(r) in bad_scripts)
+    extra_files = sorted(p for p in bad_scripts if p[6:] not in scripts)
+
+    bad_shaders = 0
+    for rel in shaders:
+        path = ctx.res(rel)
+        found = [m for m in log.msgs if m.tag == path and m.kind in ("SHADER ERROR", "ERROR")]
+        shader_lines = ["%s:%d: %s" % (path, m.line, " ".join(m.text.split())) for m in found if m.kind == "SHADER ERROR"]
+        if not shader_lines and found:
+            shader_lines = ["%s:1: %s" % (path, " ".join(found[0].text.split()))]
+        if shader_lines:
+            bad_shaders += 1
+            lines += list(dict.fromkeys(shader_lines))
+
+    def other(msg):
+        return is_compile_noise(msg) or msg.kind == "SHADER ERROR" or msg.tag in status and msg.tag.endswith(".gdshader")
+
+    engine, _ = engine_sections(log, "OTHER ENGINE", skip=lambda m: other(m) or not m.is_error, limit=6)
+    summary = []
+    if extra_files:
+        summary.append("(errors above also include %d script(s) outside the requested paths: %s)"
+                       % (len(extra_files), ", ".join(capped(extra_files, 5))))
+    if other_langs:
+        summary.append("%d C# file(s) not checked (this engine build has no C# support)" % other_langs)
+    if shaders:
+        summary.append("%d shaders, %d with errors" % (len(shaders), bad_shaders))
+    summary.append("%d scripts, %d with errors" % (len(scripts), bad_requested))
+    emit(ctx, [(lines, 2), (engine, 1), (summary, None)], "specific script paths")
+    return EXIT_PROBLEMS if (bad_scripts or bad_shaders) else EXIT_OK
+
+
+# --------------------------------------------------------------------------- run
+
+def repeats(log):
+    """Filter for engine lines that only restate another line of the same run."""
+    compile_errors = log.script_errors()
+    shader_errors = any(m.kind == "SHADER ERROR" for m in log.msgs)
+
+    def repeated(msg):
+        if msg.kind == "ERROR" and msg.text.startswith("Failed to load script"):
+            return any(path in msg.text for path in compile_errors)
+        return shader_errors and msg.text.startswith("Shader compilation failed")
+
+    return repeated
+
+
+def tree_lines(nodes):
+    lines = []
+    pending = []  # (depth, line) notes that belong after a node's listed children
+
+    def flush(depth):
+        while pending and pending[-1][0] >= depth:
+            lines.append(pending.pop()[1])
+
+    for node in nodes:
+        flush(node["d"])
+        pad = "  " * node["d"]
+        line = "%s%s%s (%s)" % (pad, "[+] " if node.get("rt") else "", node["n"], node["c"])
+        if node.get("i"):
+            line += " instance=%s" % node["i"]
+        if node.get("s"):
+            line += " script=%s" % node["s"]
+        if node.get("x"):
+            line += "  " + node["x"]
+        lines.append(line)
+        more = node.get("more")
+        if more:
+            total = sum(int(n) for n in more.values())
+            kinds = ", ".join("%d %s" % (int(n), cls) for cls, n in sorted(more.items(), key=lambda kv: -int(kv[1]))[:5])
+            pending.append((node["d"], "%s  ... +%d more children (%s)" % (pad, total, kinds)))
+    flush(0)
+    return lines
+
+
+def cmd_run(args):
+    ctx = Ctx(args)
+    prepare(ctx)
+    scene = pick_scene(ctx, args.scene) if args.scene else ""
+    frames = max(1, args.frames)
+    request = {"mode": "run", "scene": scene, "frames": frames, "depth": max(1, args.depth)}
+    limit = ctx.limit(min(900.0, 30.0 + frames * 0.25))
+    data, result, log = run_helper(ctx, request, limit, "run", extra=["--fixed-fps", "60"])
+    if ctx.broken_project:
+        return broken_project_report(ctx, "RUN %s" % (scene or "(main scene)"))
+    problems = []
+    head = []
+    data = data or {}
+    shown_scene = data.get("scene") or scene or main_scene_setting(ctx) or "(main scene)"
+    done = int(data.get("frames_done", 0))
+    if data.get("error"):
+        head.append("RUN %s: %s" % (shown_scene, data["error"]))
+        problems.append(data["error"])
+    elif result.timed_out:
+        head.append("RUN %s: stopped after %d s without finishing; %d of %d frames completed (a blocking call or endless loop in a script?)"
+                    % (shown_scene, result.secs, done, frames))
+        problems.append("timeout")
+    elif not data:
+        head.append("RUN %s: the engine exited (code %s) before the scene could start" % (shown_scene, result.rc))
+        problems.append("no result")
+    elif data.get("status") == "completed":
+        head.append("RUN %s: %d frames at a fixed 60 fps (%.1f s of game time), no window, no input"
+                    % (shown_scene, done, done / 60.0))
+    else:
+        head.append("RUN %s: the game ended by itself after about %d of %d frames (quit() was called or the engine stopped, exit code %s)"
+                    % (shown_scene, done, frames, result.rc))
+    if result.rc not in (0, None) and not result.timed_out:
+        if result.rc < 0 or "Program crashed" in result.text or "handle_crash" in result.text:
+            head.append("the engine CRASHED (exit code %s)" % result.rc)
+            problems.append("crash")
+    autoloads = data.get("autoloads", [])
+    head.append("autoloads started before the scene: " + (", ".join(autoloads) if autoloads else "(none)"))
+    current = data.get("current_scene")
+    if current and data.get("scene") and current != data["scene"]:
+        head.append("current scene at the end: %s (the game changed scene)" % current)
+
+    engine, engine_errors = engine_sections(log, "ENGINE", skip=repeats(log), limit=14)
+    if not engine:
+        engine = ["ENGINE ERRORS: none"]
+    prints = list(log.prints)
+    printed = []
+    if prints:
+        counts = {}
+        for line in prints:
+            counts[line] = counts.get(line, 0) + 1
+        printed.append("PRINTED by the game (%d lines, %d distinct)" % (len(prints), len(counts)))
+        for line, count in list(counts.items())[:15]:
+            text = line if len(line) <= 200 else line[:200] + "..."
+            printed.append("  %s%s" % ("x%d " % count if count > 1 else "", text))
+        if len(counts) > 15:
+            printed.append("  (+%d more distinct lines)" % (len(counts) - 15))
+    tree = []
+    if data.get("nodes"):
+        total = int(data["nodes"][0].get("k", 0)) + 1
+        tree.append("LIVE TREE after %d frames (%d nodes, depth <= %d; [+] = created at run time; pos is omitted when zero)%s"
+                    % (int(data.get("nodes_frame", done)), total, max(1, args.depth), "  [tree is paused]" if data.get("paused") else ""))
+        tree += tree_lines(data["nodes"])
+    emit(ctx, [(head, None), (engine, 3), (printed, 1), (tree, 2)], "--depth N (tree) or fewer --frames")
+    return EXIT_PROBLEMS if (problems or engine_errors) else EXIT_OK
+
+
+# --------------------------------------------------------------------------- doc
+
+def cmd_doc(args):
+    ctx = Ctx(args, need_project=False)
+    cache_dir = ctx.root / "doc"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        helper_stamp = "%d-%d" % (HELPER.stat().st_size, HELPER.stat().st_mtime_ns)
+    except OSError:
+        helper_stamp = "?"
+    engine_id = hashlib.sha1((ctx.godot + "|" + helper_stamp).encode()).hexdigest()[:8]
+    name = args.class_name.strip()
+    cache = cache_dir / ("%s-%s.json" % (engine_id, re.sub(r"[^A-Za-z0-9_]", "_", name.lower())))
+    classes_cache = cache_dir / ("%s-classes.json" % engine_id)
+    data = None
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if data is None:
+        known = None
+        try:
+            known = json.loads(classes_cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = None
+        if known is not None and name.lower() not in {k.lower() for k in known}:
+            data = {"unknown": True, "classes": known}
+        else:
+            empty = ctx.root / "empty-project"
+            empty.mkdir(parents=True, exist_ok=True)
+            marker = empty / "project.godot"
+            if not marker.is_file():
+                marker.write_text('config_version=5\n\n[application]\n\nconfig/name="gdcheck"\n', encoding="utf-8")
+            data, result, log = run_helper(ctx, {"mode": "doc", "class": name}, ctx.limit(60), "doc", project_dir=empty)
+            if data is None:
+                raise ToolFailure(helper_failure(result, log, "doc"))
+            if data.get("unknown"):
+                classes_cache.write_text(json.dumps(data.get("classes", [])), encoding="utf-8")
+            else:
+                cache.write_text(json.dumps(data), encoding="utf-8")
+
+    if data.get("unknown"):
+        known = data.get("classes", [])
+        lines = ["unknown class \"%s\" (not in this engine's ClassDB)" % name]
+        if name in BUILTIN_TYPES:
+            lines.append("%s is a built-in value type; ClassDB only describes Object classes such as Node or Resource." % name)
+        lower = {k.lower(): k for k in known}
+        close = [lower[m] for m in difflib.get_close_matches(name.lower(), list(lower), n=6, cutoff=0.6)]
+        close += [k for k in sorted(known) if name.lower() in k.lower() and k not in close][:8]
+        if close:
+            lines.append("closest names: " + ", ".join(close[:10]))
+        print("\n".join(lines))
+        return EXIT_PROBLEMS
+
+    needle = (args.filter or "").lower()
+    chain = data.get("chain", [])
+    head = [" < ".join(chain) + ("" if data.get("instantiable") else "   (cannot be instantiated)")]
+    children = data.get("children", [])
+    if children and not needle:
+        head.append("inherited by: " + ", ".join(capped(children, 12)))
+    sections = data.get("sections", [])
+    if not args.inherited:
+        sections = sections[:1]
+    parts = [(head, None)]
+    matched = 0
+    hidden_accessors = 0
+    for order, section in enumerate(sections):
+        body = []
+        for title, key in (("properties", "props"), ("methods", "methods"), ("signals", "signals"), ("enums and constants", "enums")):
+            items = section.get(key, [])
+            if key == "enums":
+                picked = []
+                for it in items:
+                    consts = it.get("c", [])
+                    if needle and needle not in it["n"].lower():
+                        consts = [c for c in consts if needle in c.lower()]
+                    if consts:
+                        picked.append({"n": it["n"], "t": "%s: %s" % (it["n"], ", ".join(consts))})
+                items = picked
+            elif needle:
+                items = [it for it in items if needle in it["n"].lower()]
+            elif key == "methods":
+                hidden_accessors += sum(1 for it in items if it.get("a"))
+                items = [it for it in items if not it.get("a")]
+            if not items:
+                continue
+            matched += len(items)
+            body.append("%s (%d):" % (title, len(items)))
+            body += ["  " + it["t"] for it in items]
+        if body:
+            if args.inherited:
+                body.insert(0, "== %s ==" % section["class"])
+            parts.append((body, 100 - order))
+    tail = []
+    if needle and not matched:
+        scope = "this class or its parents" if args.inherited else "this class itself"
+        tail.append("no member of %s matches \"%s\"%s" % (scope, args.filter, "" if args.inherited else "; try --inherited"))
+    elif not needle and hidden_accessors:
+        tail.append("(%d property setters/getters hidden; a filter such as \"set_\" shows them)" % hidden_accessors)
+    if not args.inherited and len(chain) > 1 and (not needle or matched):
+        tail.append("(own members only; --inherited adds those of %s)" % (", ".join(chain[1:4]) + (", ..." if len(chain) > 4 else "")))
+    parts.append((tail, None))
+    emit(ctx, parts, "a filter substring")
+    return EXIT_PROBLEMS if (needle and not matched) else EXIT_OK
+
+
+# --------------------------------------------------------------------------- shot
+
+def has_display():
+    if sys.platform.startswith("linux") or "bsd" in sys.platform:
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
+def png_size(path):
+    with open(path, "rb") as handle:
+        head = handle.read(24)
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    return struct.unpack(">II", head[16:24])
+
+
+def png_rgba(path):
+    """Decode an 8-bit RGB or RGBA PNG with the standard library only (slow fallback)."""
+    data = Path(path).read_bytes()
+    pos, chunks, header = 8, [], None
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            chunks.append(body)
+        elif kind == b"IEND":
+            break
+    if header is None or header[2] != 8 or header[3] not in (2, 6) or header[6] != 0:
+        raise ValueError("unsupported PNG layout")
+    width, height, bpp = header[0], header[1], 3 if header[3] == 2 else 4
+    raw = zlib.decompress(b"".join(chunks))
+    stride = width * bpp
+    prev = bytearray(stride)
+    out = bytearray()
+    pos = 0
+    for _ in range(height):
+        kind = raw[pos]
+        line = bytearray(raw[pos + 1:pos + 1 + stride])
+        pos += 1 + stride
+        if kind == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif kind == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif kind == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif kind == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if bpp == 4:
+            out += line
+        else:
+            rgba = bytearray(width * 4)
+            rgba[0::4], rgba[1::4], rgba[2::4] = line[0::3], line[1::3], line[2::3]
+            rgba[3::4] = b"\xff" * width
+            out += rgba
+    return bytes(out)
+
+
+def frame_stats(path, ffmpeg):
+    """(mean brightness 0-255, distinct colours, first pixel as #rrggbb)."""
+    pixels = None
+    if ffmpeg:
+        try:
+            done = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgba", "-"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+            if done.returncode == 0 and done.stdout and len(done.stdout) % 4 == 0:
+                pixels = done.stdout
+        except (OSError, subprocess.SubprocessError):
+            pixels = None
+    if pixels is None:
+        pixels = png_rgba(path)
+    count = len(pixels) // 4
+    if count == 0:
+        raise ValueError("empty image")
+    red, green, blue = sum(pixels[0::4]), sum(pixels[1::4]), sum(pixels[2::4])
+    brightness = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / count
+    if array.array("I").itemsize == 4:
+        distinct = len(set(array.array("I", pixels)))
+    else:
+        distinct = len(set(zip(pixels[0::4], pixels[1::4], pixels[2::4])))
+    return brightness, distinct, "#%02x%02x%02x" % (pixels[0], pixels[1], pixels[2])
+
+
+def contact_sheet(ffmpeg, frames, out_path, width, height):
+    """Join the frames into one grid no wider than 1280 px. Returns a description or None."""
+    count = len(frames)
+    cols = 1 if count == 1 else 2 if count <= 4 else 3 if count <= 9 else 4
+    rows = -(-count // cols)
+    pad = 6
+    cell_max = (1280 - pad * (cols - 1)) // cols
+    scale, flags = "", "bicubic"
+    cell_w, cell_h = width, height
+    if width > cell_max:
+        cell_w = cell_max
+        cell_h = max(1, round(height * cell_w / width))
+        note = "scaled down to %dx%d" % (cell_w, cell_h)
+    elif width * 2 <= cell_max:
+        factor = min(8, cell_max // width)
+        cell_w, cell_h, flags = width * factor, height * factor, "neighbor"
+        note = "enlarged x%d to %dx%d" % (factor, cell_w, cell_h)
+    else:
+        note = "at original size %dx%d" % (width, height)
+    scale = "scale=%d:%d:flags=%s," % (cell_w, cell_h, flags)
+    folder = Path(frames[0]).parent
+    for index, frame in enumerate(frames, 1):
+        shutil.copyfile(frame, folder / ("sheet_in_%04d.png" % index))
+    command = [ffmpeg, "-v", "error", "-nostdin", "-y", "-start_number", "1", "-i", "sheet_in_%04d.png",
+               "-vf", "%stile=%dx%d:padding=%d:color=0xFF00FF" % (scale, cols, rows, pad), "-frames:v", "1", str(out_path)]
+    try:
+        done = subprocess.run(command, cwd=str(folder), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        for index in range(1, count + 1):
+            try:
+                (folder / ("sheet_in_%04d.png" % index)).unlink()
+            except OSError:
+                pass
+    if done.returncode != 0 or not Path(out_path).is_file():
+        return None
+    return "%d x %d grid with magenta dividers, frames in reading order (left to right, then down), each %s" % (cols, rows, note)
+
+
+def cmd_shot(args):
+    if not has_display():
+        raise ToolFailure("shot needs a display: DISPLAY is not set (start Xvfb and export DISPLAY, or run under xvfb-run)")
+    ctx = Ctx(args)
+    prepare(ctx)
+    scene = pick_scene(ctx, args.scene)
+    frames = max(1, min(args.frames, 3600))
+    count = max(1, min(args.count, 16, frames))
+    fps = max(1, args.fps)
+    frame_dir = ctx.work / "frames"
+    shutil.rmtree(frame_dir, ignore_errors=True)
+    frame_dir.mkdir(parents=True)
+    argv = ["--path", str(ctx.mirror), "--write-movie", str(frame_dir / "f.png"), "--fixed-fps", str(fps),
+            "--quit-after", str(frames), "--audio-driver", "Dummy"]
+    driver = args.driver or os.environ.get("GDCHECK_RENDERING_DRIVER")
+    if driver:
+        argv += ["--rendering-driver", driver]
+    argv.append(scene)
+    if ctx.broken_project:
+        return broken_project_report(ctx, "SHOT %s" % scene)
+    result = run_engine(ctx, argv, ctx.limit(min(1200.0, 90.0 + frames * 0.5)), "shot", watch_start=True)
+    log = EngineLog(result.text, ctx.mirror)
+    ctx.check_project_loaded(log)
+    if ctx.broken_project:
+        shutil.rmtree(frame_dir, ignore_errors=True)
+        return broken_project_report(ctx, "SHOT %s" % scene)
+    written = sorted(frame_dir.glob("f*.png"))
+    if not written:
+        reason = "timed out after %d s" % result.secs if result.timed_out else "exit code %s" % result.rc
+        detail = [msg.show(n) for msg, n in dedupe([m for m in log.msgs if m.is_error])[:5]]
+        shutil.rmtree(frame_dir, ignore_errors=True)
+        raise ToolFailure("shot: the engine rendered no frames (%s); is the display usable for OpenGL/Vulkan?%s"
+                          % (reason, ("\n  " + "\n  ".join(detail)) if detail else ""))
+    total = len(written)
+    picks = sorted({min(total, max(1, round((i + 1) * total / count))) for i in range(count)})
+    shots = ctx.root.parent / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    stem = "%s-%s" % (re.sub(r"[^A-Za-z0-9_-]", "_", os.path.splitext(os.path.basename(scene))[0]) or "scene",
+                      time.strftime("%H%M%S"))
+    kept = []
+    for number in picks:
+        target = shots / ("%s-f%04d.png" % (stem, number))
+        shutil.copyfile(written[number - 1], target)
+        kept.append((number, target))
+    shutil.rmtree(frame_dir, ignore_errors=True)
+
+    width, height = png_size(kept[0][1])
+    ffmpeg = shutil.which("ffmpeg")
+    problems = []
+    blank = []
+    rows = []
+    signatures = set()
+    for number, path in kept:
+        try:
+            brightness, distinct, first = frame_stats(path, ffmpeg)
+        except (ValueError, OSError, zlib.error) as exc:
+            rows.append("  frame %d: could not read pixels (%s)  %s" % (number, exc, path))
+            continue
+        signatures.add(_file_hash(path))
+        flag = ""
+        if distinct <= 1:
+            flag = "  <-- BLANK: one flat colour %s" % first
+            blank.append((number, first))
+        elif brightness < 2.0:
+            flag = "  <-- almost entirely black"
+            problems.append("frame %d is almost entirely black (mean brightness %.1f/255)" % (number, brightness))
+        rows.append("  frame %d: mean brightness %.0f/255, %d distinct colours%s  %s" % (number, brightness, distinct, flag, path))
+    if blank and len(blank) == len(kept):
+        problems.append("every picked frame is one flat colour (%s): nothing visible was drawn" % ", ".join(sorted({c for _, c in blank})))
+    else:
+        problems += ["frame %d is one flat colour (%s): nothing visible was drawn" % item for item in blank]
+    head = ["SHOT %s: %d frames rendered at %d fps (%.1f s of game time), frame size %dx%d"
+            % (scene, total, fps, total / float(fps), width, height)]
+    if result.timed_out:
+        head.append("note: the engine was stopped after %d s; only %d of %d frames were written" % (result.secs, total, frames))
+    sheet_note = None
+    if ffmpeg and len(kept) >= 1:
+        sheet = shots / (stem + ".png")
+        sheet_note = contact_sheet(ffmpeg, [str(path) for _, path in kept], sheet, width, height)
+        if sheet_note:
+            head.append("contact sheet: %s" % sheet)
+            head.append("  %s; frames %s" % (sheet_note, ", ".join(str(number) for number, _ in kept)))
+    if not sheet_note:
+        head.append("contact sheet: not made (%s); view the frame files below instead"
+                    % ("ffmpeg failed" if ffmpeg else "ffmpeg is not installed"))
+    if len(kept) > 1 and len(signatures) == 1:
+        head.append("note: all %d picked frames are identical (nothing moves or animates in this time span)" % len(kept))
+    engine, engine_errors = engine_sections(log, "ENGINE", skip=repeats(log), limit=8)
+    tail = []
+    if problems:
+        tail = ["PROBLEMS (%d)" % len(problems)] + ["- " + p for p in problems]
+    emit(ctx, [(head, None), (rows, None), (tail, None), (engine, 1)], "--count K")
+    return EXIT_PROBLEMS if (problems or engine_errors) else EXIT_OK
+
+
+# --------------------------------------------------------------------------- command line
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-C", "--project", metavar="DIR", default=argparse.SUPPRESS,
+                        help="project directory (default: the current directory or the nearest parent with project.godot)")
+    common.add_argument("--max-chars", type=int, metavar="N", default=argparse.SUPPRESS,
+                        help="cut the report at about N characters (default %d; 0 = no limit)" % DEFAULT_MAX_CHARS)
+    common.add_argument("--timeout", type=float, metavar="SECONDS", default=argparse.SUPPRESS,
+                        help="hard time limit for each engine launch")
+    parser = argparse.ArgumentParser(
+        prog="gdcheck", parents=[common],
+        description="Inspect a Godot 4 project as saved on disk with the real engine. Never writes into the project. "
+                    "Exit code 0 = no problems, 1 = problems found, 2 = gdcheck itself failed.")
+    sub = parser.add_subparsers(dest="command", metavar="command")
+
+    p = sub.add_parser("project", parents=[common], help="one-screen summary of project.godot and the project's files",
+                       description="Project name, main scene, autoloads, input actions stored in project.godot, layer names, "
+                                   "display settings, other stored settings, then scene and script paths.")
+    p.set_defaults(func=cmd_project)
+
+    p = sub.add_parser("scene", parents=[common], help="node tree of a saved scene, with warnings",
+                       description="Load a saved scene and print its node tree: name, type, script, instanced scene file, "
+                                   "% for unique names, groups, the properties stored in the scene file, and signal connections "
+                                   "as `signal -> target.method`. A WARNINGS section follows: unset exported variables, resources "
+                                   "that failed to load, scripts that failed to compile, stored properties the node does not have, "
+                                   "node configuration warnings (for example a collision shape with no shape), broken signal "
+                                   "connections and duplicate sibling names. The scene is instantiated outside the tree, so "
+                                   "_ready() does not run. A .tres file may be given instead; its properties are printed.")
+    p.add_argument("scene", nargs="?", help="res://path.tscn or a path relative to the current directory (default: the main scene)")
+    p.add_argument("--path", metavar="NodePath", help="print only this node and its subtree (path relative to the scene root, e.g. Player/Sprite2D)")
+    p.add_argument("--depth", type=int, metavar="N", help="print at most N levels below the starting node")
+    p.add_argument("--all-props", action="store_true", help="show every property that differs from its default, not only those stored in this file")
+    p.add_argument("--expand", action="store_true", help="also list the nodes inside instanced sub-scenes")
+    p.set_defaults(func=cmd_scene)
+
+    p = sub.add_parser("scripts", parents=[common], help="compile every script and shader and list the errors",
+                       description="Compile .gd scripts and .gdshader shaders (default: all in the project) and report errors as "
+                                   "path:line: message. The last line is `N scripts, K with errors`.")
+    p.add_argument("paths", nargs="*", help="files or directories to check (res:// or relative paths)")
+    p.set_defaults(func=cmd_scripts)
+
+    p = sub.add_parser("run", parents=[common], help="run the game without a window and report errors and the live tree",
+                       description="Run the main scene (or --scene) headless for N frames at a fixed 60 fps with autoloads, then "
+                                   "report engine errors and warnings (de-duplicated, with counts), what the game printed, and a "
+                                   "summary of the live node tree, where [+] marks nodes created at run time.")
+    p.add_argument("--scene", help="scene to run instead of the main scene")
+    p.add_argument("--frames", type=int, default=120, metavar="N", help="frames to run (default 120 = 2 s of game time)")
+    p.add_argument("--depth", type=int, default=4, metavar="N", help="levels of the live tree to print (default 4)")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("doc", parents=[common], help="properties, methods, signals and enums of an engine class",
+                       description="Print a class from the engine's ClassDB: inheritance chain, then its own properties "
+                                   "(name: type = default), methods with signatures, signals and enums. An optional filter keeps "
+                                   "only members whose name contains it.")
+    p.add_argument("class_name", metavar="ClassName")
+    p.add_argument("filter", nargs="?", help="keep only members whose name contains this text (case-insensitive)")
+    p.add_argument("--inherited", action="store_true", help="include members of parent classes")
+    p.set_defaults(func=cmd_doc)
+
+    p = sub.add_parser("shot", parents=[common], help="render frames to one contact-sheet image",
+                       description="Render the main scene (or --scene) with a real window, pick up to K evenly spaced frames, "
+                                   "join them into one contact-sheet PNG no wider than 1280 px under the scratch directory, and "
+                                   "print its path with per-frame brightness and colour counts. Blank frames are flagged. "
+                                   "Needs a display (DISPLAY on Linux).")
+    p.add_argument("--scene", help="scene to render instead of the main scene")
+    p.add_argument("--frames", type=int, default=60, metavar="N", help="frames to render (default 60)")
+    p.add_argument("--count", type=int, default=4, metavar="K", help="frames to keep in the sheet (default 4)")
+    p.add_argument("--fps", type=int, default=60, metavar="F", help="game frames per second while rendering (default 60)")
+    p.add_argument("--driver", metavar="NAME", help="rendering driver to force, e.g. opengl3 or vulkan (default: the project's)")
+    p.set_defaults(func=cmd_shot)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return EXIT_TOOL
+    for signum in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if signum is not None:
+            try:
+                signal.signal(signum, _on_signal)
+            except (OSError, ValueError):
+                pass
+    for stream in (sys.stdout, sys.stderr):
+        try:  # reports contain node names and paths; never fail on a C/ASCII locale
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+    try:
+        code = args.func(args)
+        if code == EXIT_OK and _FLAGS["problem"]:
+            code = EXIT_PROBLEMS
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:  # e.g. `gdcheck ... | head`
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return code
+    except ToolFailure as exc:
+        sys.stderr.write("gdcheck: %s\n" % exc)
+        return EXIT_TOOL
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+        return EXIT_TOOL
+    except Exception as exc:  # a bug in gdcheck must still exit 2 with one readable line
+        sys.stderr.write("gdcheck: internal error: %s: %s\n" % (type(exc).__name__, exc))
+        if os.environ.get("GDCHECK_DEBUG"):
+            raise
+        return EXIT_TOOL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

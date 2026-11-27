@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Summarises benchmark runs and compares them task by task.
+
+  python kappa/compare.py                      table of every run under ../gdb-runs
+  python kappa/compare.py --vs CONTROL [RUN..] paired comparison of each run against CONTROL
+  python kappa/compare.py --fails RUN          failure messages of one run
+
+A run is a directory holding the runner's final_results.json. `published:astra` and `published:opus48`
+name the per-task results the benchmark authors published, restricted to the tasks the other run covers.
+Costs are recomputed from token counts at the prices below, because the runner's own table predates these models.
+"""
+import argparse
+import json
+import math
+import random
+import statistics
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNS = ROOT.parent / "gdb-runs"
+PUBLISHED = {
+    "published:astra": ROOT / "results/gpt6_astra_codex_runtime_video_high_full_333/final_results.json",
+    "published:opus48": ROOT / "results/opus48_claude_code_runtime_video_full_333/final_results.json",
+}
+# USD per million tokens: (uncached input, cached input, output). OpenAI standard short-context, read 2026-11-27.
+PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
+          "gpt-6-astra": (10.0, 1.0, 50.0), "gpt-5.6-sol": (4.0, 0.40, 20.0)}
+
+
+def load(name):
+    path = PUBLISHED.get(name) or (RUNS / name / "final_results.json")
+    data = json.loads(path.read_text())
+    return {row["task_name"]: row for row in data["tasks"]}
+
+
+def cost(row):
+    price = next((v for k, v in PRICES.items() if k in str(row.get("model", "")).lower()), None)
+    if not price:
+        return row.get("cost_usd") or 0.0
+    cached = min(row.get("cache_read_tokens", 0) or 0, row.get("input_tokens", 0) or 0)
+    fresh = (row.get("input_tokens", 0) or 0) - cached
+    return (fresh * price[0] + cached * price[1] + (row.get("output_tokens", 0) or 0) * price[2]) / 1e6
+
+
+def summary(name, rows):
+    n = len(rows)
+    passed = sum(bool(r["success"]) for r in rows.values())
+    p = passed / n
+    half = 1.96 * math.sqrt(p * (1 - p) / n)
+    durations = [r.get("solver_duration") or 0 for r in rows.values()]
+    slow = sum(d >= 570 for d in durations)
+    tokens = [(r.get("input_tokens") or 0) + (r.get("output_tokens") or 0) for r in rows.values()]
+    costs = [cost(r) for r in rows.values()]
+    return (f"{name:46s} {passed:3d}/{n:<3d} {100*p:5.1f}% ±{100*half:4.1f}  "
+            f"time {statistics.mean(durations):5.0f}s (>=570s: {slow:2d})  tokens {statistics.mean(tokens)/1000:6.0f}k  "
+            f"${statistics.mean(costs):.3f}/task  ${sum(costs):7.2f} total")
+
+
+def mcnemar_exact(only_a, only_b):
+    n = only_a + only_b
+    if n == 0:
+        return 1.0
+    k = min(only_a, only_b)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def paired(control_name, run_name):
+    a, b = load(control_name), load(run_name)
+    tasks = sorted(set(a) & set(b))
+    wins = [t for t in tasks if b[t]["success"] and not a[t]["success"]]
+    losses = [t for t in tasks if a[t]["success"] and not b[t]["success"]]
+    both = sum(bool(a[t]["success"] and b[t]["success"]) for t in tasks)
+    diffs = [int(bool(b[t]["success"])) - int(bool(a[t]["success"])) for t in tasks]
+    rng = random.Random(7)
+    boots = sorted(statistics.mean(rng.choices(diffs, k=len(diffs))) for _ in range(5000))
+    lo, hi = boots[int(0.025 * len(boots))], boots[int(0.975 * len(boots))]
+    pa, pb = sum(bool(a[t]["success"]) for t in tasks), sum(bool(b[t]["success"]) for t in tasks)
+    print(f"{run_name}  vs  {control_name}   ({len(tasks)} shared tasks)")
+    print(f"  pass: {pb} vs {pa}   difference {100*(pb-pa)/len(tasks):+.1f} points  (95% interval {100*lo:+.1f} to {100*hi:+.1f})")
+    print(f"  both pass {both}, gained {len(wins)}, lost {len(losses)}, both fail {len(tasks)-both-len(wins)-len(losses)};  exact McNemar p = {mcnemar_exact(len(wins), len(losses)):.3f}")
+    print(f"  gained: {' '.join(t[5:] for t in wins) or '-'}")
+    print(f"  lost:   {' '.join(t[5:] for t in losses) or '-'}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vs")
+    ap.add_argument("--fails")
+    ap.add_argument("runs", nargs="*")
+    args = ap.parse_args()
+    if args.fails:
+        for task, row in sorted(load(args.fails).items()):
+            if not row["success"]:
+                print(f"{task}  {row.get('solver_duration') or 0:4.0f}s  {str(row.get('message'))[:150]}")
+        return
+    names = args.runs or sorted(p.name for p in RUNS.iterdir() if (p / "final_results.json").exists() and not p.name.startswith("smoke"))
+    if args.vs:
+        for name in names:
+            if name != args.vs:
+                paired(args.vs, name)
+                print()
+        return
+    for name in names:
+        print(summary(name, load(name)))
+
+
+if __name__ == "__main__":
+    main()

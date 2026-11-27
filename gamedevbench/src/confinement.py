@@ -51,6 +51,14 @@ DEFAULT_PROVIDER_HOSTS = {
 DEFAULT_DOCUMENTATION_HOSTS = ("docs.godotengine.org",)
 
 
+
+def _runtime_agent(agent: str, model: Optional[str]) -> str:
+    """The Kappa harness drives a vendor runtime chosen by model; confine it exactly like that runtime."""
+    if agent != "kappa":
+        return agent
+    return "claude-code" if (model or "").lower().startswith("claude") else "codex"
+
+
 def _anthropic_gateway_host() -> Optional[str]:
     """Return the ANTHROPIC_BASE_URL host when a gateway is configured."""
     base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
@@ -80,6 +88,7 @@ def provider_hosts_for(
     additional_hosts: Sequence[str] = (),
 ) -> Tuple[str, ...]:
     """Return provider and documentation hosts allowed for a solver selection."""
+    agent = _runtime_agent(agent, model)
     hosts = set(DEFAULT_PROVIDER_HOSTS.get(agent, ()))
     hosts.update(DEFAULT_DOCUMENTATION_HOSTS)
     model_lower = (model or "").lower()
@@ -236,6 +245,7 @@ def _safe_environment() -> Dict[str, str]:
         "OR_SITE_URL",
         "OR_APP_NAME",
         "OPENROUTER_API_BASE",
+        "KAPPA_PROFILE",
     )
     environment = {
         key: os.environ[key]
@@ -275,6 +285,7 @@ def _safe_environment() -> Dict[str, str]:
 
 def _secret_environment(agent: str, model: Optional[str]) -> Dict[str, str]:
     """Collect only credentials needed by the selected solver/provider."""
+    agent = _runtime_agent(agent, model)
     model_lower = (model or "").lower()
     keys: Tuple[str, ...]
     if agent == "claude-code":
@@ -756,7 +767,8 @@ def run_confined_solver(
         private_home = Path(home_root)
         output_dir = Path(output_root)
         proxy_dir = Path(proxy_root)
-        _stage_private_home(agent, private_home)
+        runtime_agent = _runtime_agent(agent, model)
+        _stage_private_home(runtime_agent, private_home)
 
         config = {
             "agent": agent,
@@ -783,14 +795,14 @@ def run_confined_solver(
 
         proxy_socket = proxy_dir / "provider.sock"
         command = build_bwrap_command(
-            agent=agent,
+            agent=runtime_agent,
             workspace=workspace,
             private_home=private_home,
             output_dir=output_dir,
             proxy_dir=proxy_dir,
             worker_config=worker_config,
             worker_output=worker_output,
-            use_private_display=use_runtime_video or use_mcp,
+            use_private_display=use_runtime_video or use_mcp or agent == "kappa",
             godot_path=godot_path,
         )
         outer_timeout = timeout_seconds + 120 if timeout_seconds else None

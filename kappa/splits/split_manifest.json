@@ -1,0 +1,48 @@
+{
+  "seed": 20261127,
+  "tasks": 333,
+  "families": 80,
+  "largest_family": 54,
+  "tasks_with_no_family_information": [
+    "task_0021"
+  ],
+  "dev": {
+    "count": 111,
+    "by_published_solves": {
+      "0": 31,
+      "1": 16,
+      "2": 28,
+      "3": 36
+    }
+  },
+  "holdout": {
+    "count": 222,
+    "by_published_solves": {
+      "0": 61,
+      "1": 32,
+      "2": 56,
+      "3": 73
+    }
+  },
+  "published_pass_percent": {
+    "astra_high_codex": {
+      "all": 68.8,
+      "dev": 68.5,
+      "holdout": 68.9
+    },
+    "opus48_claude_code": {
+      "all": 55.9,
+      "dev": 56.8,
+      "holdout": 55.4
+    },
+    "glm52_opencode": {
+      "all": 38.4,
+      "dev": 36.9,
+      "holdout": 39.2
+    }
+  },
+  "sha256": {
+    "dev": "7200c6b6006307bb8e0cac7233f2013037316c944266e4d38884d39c89896f25",
+    "holdout": "8348a3dcb35d37b7816802802ee35a109e0874a7f593aa36b06c219f9547bfd6"
+  }
+}
