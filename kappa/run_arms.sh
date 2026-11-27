@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs on the VM. Usage: run_arms.sh <queue-name> <spec>...   spec = kappa:<profile> | base:<suffix>
-# Environment: MODEL, EFFORT, SPLIT (dev|val|test|holdout), PARALLEL.
+# Environment: MODEL, EFFORT, SPLIT (dev|val|test|holdout), PARALLEL, BASE_AGENT (vendor solver for base: runs).
 # Every run executes from its own frozen copy of ~/gdb-dev, so later edits cannot change a run in progress.
 export PATH=$HOME/.local/bin:$PATH
-MODEL=${MODEL:-gpt-6.2-sol}; EFFORT=${EFFORT:-xhigh}; SPLIT=${SPLIT:-dev}; PARALLEL=${PARALLEL:-8}
+MODEL=${MODEL:-gpt-6.2-sol}; EFFORT=${EFFORT:-xhigh}; SPLIT=${SPLIT:-dev}; PARALLEL=${PARALLEL:-8}; BASE_AGENT=${BASE_AGENT:-codex}
 TAG="$(echo "$MODEL" | tr -d '.-')_${EFFORT}_${SPLIT}"
 mkdir -p ~/runs ~/src
 queue=$1; shift
@@ -11,7 +11,7 @@ for spec in "$@"; do
   kind=${spec%%:*}; arg=${spec#*:}
   suffix=""; case "$arg" in *@*) suffix="_${arg#*@}"; arg=${arg%@*};; esac
   if [ "$kind" = kappa ]; then name="kappa_${arg//+/_}_${TAG}${suffix}"; export KAPPA_PROFILE="$arg"; agent=kappa
-  else name="base_codex_${TAG}_${arg}"; unset KAPPA_PROFILE; agent=codex; fi
+  else name="base_${BASE_AGENT//-/}_${TAG}_${arg}"; unset KAPPA_PROFILE; agent=$BASE_AGENT; fi
   src=~/src/$name
   rm -rf "$src" && cp -al ~/gdb-dev "$src" && rm -rf "$src/.venv" "$src/tasks/test_result" && mkdir -p "$src/tasks/test_result"
   cd "$src" && uv sync -q
