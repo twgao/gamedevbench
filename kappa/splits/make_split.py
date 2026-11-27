@@ -129,7 +129,32 @@ def main():
     dev_set = set(dev)
     holdout = sorted(t for t in tasks if t not in dev_set)
 
-    for name, items in (("dev", dev), ("holdout", holdout)):
+    # Second stage: the holdout families are halved into `val` (occasional generalisation checks, pass rates
+    # only, failures never inspected) and `test` (run once, on the frozen design).
+    rest = [g for g in groups if g[0] not in dev_set]
+    target2 = {s: 0.5 * sum(1 for t in holdout if stratum[t] == s) for s in range(4)}
+    rng2 = random.Random(SEED + 1)
+    best2 = None
+    for _ in range(40000):
+        order = rest[:]
+        rng2.shuffle(order)
+        picked, count, size = [], collections.Counter(), 0
+        for g in order:
+            if size + len(g) > len(holdout) / 2 + 1:
+                continue
+            picked.append(g)
+            count.update(stratum[t] for t in g)
+            size += len(g)
+            if size >= len(holdout) / 2 - 1:
+                break
+        score = sum(abs(count[s] - target2[s]) for s in range(4)) + abs(size - len(holdout) / 2)
+        if best2 is None or score < best2[0]:
+            best2 = (score, picked)
+    val = sorted(t for g in best2[1] for t in g)
+    val_set = set(val)
+    test = sorted(t for t in holdout if t not in val_set)
+
+    for name, items in (("dev", dev), ("holdout", holdout), ("val", val), ("test", test)):
         (OUT / f"{name}.yaml").write_text("tasks:\n" + "".join(f"- {t}\n" for t in items))
 
     def rate(items, run):
@@ -143,8 +168,10 @@ def main():
         "tasks_with_no_family_information": unknown,
         "dev": {"count": len(dev), "by_published_solves": dict(sorted(collections.Counter(stratum[t] for t in dev).items()))},
         "holdout": {"count": len(holdout), "by_published_solves": dict(sorted(collections.Counter(stratum[t] for t in holdout).items()))},
-        "published_pass_percent": {run: {"all": rate(tasks, run), "dev": rate(dev, run), "holdout": rate(holdout, run)} for run in PUBLISHED},
-        "sha256": {name: hashlib.sha256((OUT / f"{name}.yaml").read_bytes()).hexdigest() for name in ("dev", "holdout")},
+        "val": {"count": len(val), "by_published_solves": dict(sorted(collections.Counter(stratum[t] for t in val).items()))},
+        "test": {"count": len(test), "by_published_solves": dict(sorted(collections.Counter(stratum[t] for t in test).items()))},
+        "published_pass_percent": {run: {"all": rate(tasks, run), "dev": rate(dev, run), "val": rate(val, run), "test": rate(test, run)} for run in PUBLISHED},
+        "sha256": {name: hashlib.sha256((OUT / f"{name}.yaml").read_bytes()).hexdigest() for name in ("dev", "holdout", "val", "test")},
     }
     (OUT / "split_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))

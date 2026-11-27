@@ -24,25 +24,48 @@
       "3": 73
     }
   },
+  "val": {
+    "count": 111,
+    "by_published_solves": {
+      "0": 22,
+      "1": 20,
+      "2": 30,
+      "3": 39
+    }
+  },
+  "test": {
+    "count": 111,
+    "by_published_solves": {
+      "0": 39,
+      "1": 12,
+      "2": 26,
+      "3": 34
+    }
+  },
   "published_pass_percent": {
     "astra_high_codex": {
       "all": 68.8,
       "dev": 68.5,
-      "holdout": 68.9
+      "val": 73.0,
+      "test": 64.9
     },
     "opus48_claude_code": {
       "all": 55.9,
       "dev": 56.8,
-      "holdout": 55.4
+      "val": 59.5,
+      "test": 51.4
     },
     "glm52_opencode": {
       "all": 38.4,
       "dev": 36.9,
-      "holdout": 39.2
+      "val": 45.0,
+      "test": 33.3
     }
   },
   "sha256": {
     "dev": "7200c6b6006307bb8e0cac7233f2013037316c944266e4d38884d39c89896f25",
-    "holdout": "8348a3dcb35d37b7816802802ee35a109e0874a7f593aa36b06c219f9547bfd6"
+    "holdout": "8348a3dcb35d37b7816802802ee35a109e0874a7f593aa36b06c219f9547bfd6",
+    "val": "8badb166f6b0910aed911ea1749f9d920d694f3338a1af60b19e87d8b86f44d0",
+    "test": "33073242ae16743b0678a5e7b418b82ce3c8999371b70821f9bf51f8e548ec22"
   }
 }

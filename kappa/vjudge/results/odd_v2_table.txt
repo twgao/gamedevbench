@@ -1,0 +1,42 @@
+tasks: 55 (visual 30, nonvisual 25); judgments: 220; judge errors: 0
+
+REFERENCE SOLUTIONS (truth: done). A `fail` here is a false alarm.
+  class         n   pass  unsure   fail   false alarms
+  all          55     15      37      3   3/55 (5%)
+  visual       30     15      14      1   1/30 (3%)
+  nonvisual    25      0      23      2   2/25 (8%)
+
+STARTING PROJECTS (truth: not done). A `pass` here is a miss.
+  class         n   pass  unsure   fail   misses         caught (fail)
+  all          55      2      13     40   2/55 (4%)      40/55 (73%)
+  visual       30      2       1     27   2/30 (7%)      27/30 (90%)
+  nonvisual    25      0      12     13   0/25 (0%)      13/25 (52%)
+
+AGENT OUTPUTS (truth: the hidden tests).
+  class         n | tests passed: pass unsure fail | tests failed: pass unsure fail | fail precision   fail recall     unsure
+  all         110 |                 26     48    1 |                  2     33    0 | 0/1 (0%)         0/35 (0%)       81/110 (74%)
+  visual       60 |                 24     23    1 |                  2     10    0 | 0/1 (0%)         0/12 (0%)       33/60 (55%)
+  nonvisual    50 |                  2     25    0 |                  0     23    0 | 0/0              0/23 (0%)       48/50 (96%)
+
+IS A `fail` MORE RELIABLE WHEN A MAJOR FINDING IS VISIBLE IN THE FRAMES?
+  (reference solutions and agent outputs only; a `fail` is right when the truth is not done)
+  class       fail with a visible major finding: right   | fail with report-only major findings: right
+  all         0/3 (0%)                                   | 0/1 (0%)
+  visual      0/1 (0%)                                   | 0/1 (0%)
+  nonvisual   0/2 (0%)                                   | 0/0
+  major findings raised against projects that are done (each one is wrong by the tests' measure):
+  all         5 major findings over 130 done projects: 3 visible in frames, 2 from reports only
+  visual      3 major findings over 78 done projects: 1 visible in frames, 2 from reports only
+  nonvisual   2 major findings over 52 done projects: 2 visible in frames, 0 from reports only
+
+ACTION RULE: act only on a `fail` that carries at least K major findings. How often it fires:
+  K   starting projects      reference solutions    agent outputs, tests passed  agent outputs, tests failed
+  1   40/55 (73%)            3/55 (5%)              1/75 (1%)                    0/35 (0%)
+  2   33/55 (60%)            0/55 (0%)              1/75 (1%)                    0/35 (0%)
+  3   29/55 (53%)            0/55 (0%)              0/75 (0%)                    0/35 (0%)
+  4   26/55 (47%)            0/55 (0%)              0/75 (0%)                    0/35 (0%)
+  6   21/55 (38%)            0/55 (0%)              0/75 (0%)                    0/35 (0%)
+  8   17/55 (31%)            0/55 (0%)              0/75 (0%)                    0/35 (0%)
+
+PER JUDGMENT: 48 s mean, 51 s median, 88 s max (render 30 s mean, model 18 s mean); $0.052 mean, $11.52 total; tokens mean in 18839 (cached 0) out 1467
+judgments with no rendered image at all: 3
