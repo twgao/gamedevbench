@@ -83,8 +83,32 @@ def paired(control_name, run_name):
     print(f"  lost:   {' '.join(t[5:] for t in losses) or '-'}")
 
 
+def split_lists():
+    out = {}
+    for name in ("dev", "val", "test"):
+        path = ROOT / "kappa/splits" / f"{name}.yaml"
+        out[name] = {l[2:].strip() for l in path.read_text().splitlines() if l.startswith("- ")}
+    return out
+
+
+def by_split(control_name, run_name):
+    """Pass counts per task list. `dev` was used for tuning; `val` for one generalisation check; `test` is untouched."""
+    a, b = load(control_name), load(run_name)
+    print(f"{run_name}  vs  {control_name}")
+    for name, tasks in list(split_lists().items()) + [("all", set(a) & set(b))]:
+        shared = sorted(tasks & set(a) & set(b))
+        if not shared:
+            continue
+        pa, pb = sum(bool(a[t]["success"]) for t in shared), sum(bool(b[t]["success"]) for t in shared)
+        wins = sum(bool(b[t]["success"]) and not a[t]["success"] for t in shared)
+        losses = sum(bool(a[t]["success"]) and not b[t]["success"] for t in shared)
+        print(f"  {name:5s} {len(shared):3d} tasks: {pb:3d} ({100*pb/len(shared):5.1f}%) vs {pa:3d} ({100*pa/len(shared):5.1f}%)   "
+              f"{100*(pb-pa)/len(shared):+5.1f} points   gained {wins}, lost {losses}, McNemar p = {mcnemar_exact(wins, losses):.3f}")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--by-split", action="store_true", help="with --vs: break the comparison down by dev / val / test")
     ap.add_argument("--vs")
     ap.add_argument("--fails")
     ap.add_argument("runs", nargs="*")
@@ -98,7 +122,7 @@ def main():
     if args.vs:
         for name in names:
             if name != args.vs:
-                paired(args.vs, name)
+                (by_split if args.by_split else paired)(args.vs, name)
                 print()
         return
     for name in names:

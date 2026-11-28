@@ -268,6 +268,8 @@ class KappaSolver(BaseSolver):
             options["effort"] = self.effort
         if session:
             options["resume"] = session
+        # The SDK aborts a session when one message exceeds its 1 MB default, which a single image read can do.
+        options["max_buffer_size"] = 64 * 1024 * 1024
 
         state = {"text": [], "usage": TokenUsage(), "cost": 0.0, "model": self.model, "session": session}
 
