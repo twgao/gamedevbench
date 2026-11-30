@@ -15,8 +15,9 @@ KAPPA_PROFILE=v5-claude uv run gamedevbench --agent kappa --model claude-opus-5-
 ## Results (all 333 tasks)
 
 Godot 4.4.1, Linux, `strict-v1` confinement, 600-second solver limit, one attempt per task. Costs are recomputed from
-token counts at list prices (Anthropic read 2026-11-29, OpenAI read 2026-11-30); the runner's own Claude cost
-double-counted resumed sessions and is not used.
+token counts at list prices (Anthropic read 2026-11-29, OpenAI and Google read 2026-11-30); the runner's own Claude
+cost double-counted resumed sessions and is not used. Gemini ran on Vertex AI and is priced at the Gemini API list
+prices, which could not be checked against Vertex's own page.
 
 **Cost correction, 2026-11-30.** Earlier versions of this table priced all uncached GPT input at the input rate.
 From GPT-5.6 on, OpenAI bills input that is written to the prompt cache at a separate rate, 1.25 times the input
@@ -28,6 +29,7 @@ from $0.063 to $0.072). Pass counts are unchanged.
 |---|---|---|---|---|
 | **Kappa v8-claude + Claude Opus 5.5** | high | 281 | 84.4% | $0.21 |
 | **Kappa v19 + GPT-6.2 Sol** (shared prompt cache) | low | 278, 277 | 83.3% | **$0.048** |
+| **Kappa g1 + Gemini 4 Hydrogen** (Antigravity CLI, v12 text) | medium | 277, 276 | 83.0% | $0.132 |
 | Kappa v16-key + GPT-6.2 Sol (v12 prompts, shared cache key only) | low | 277, 276 | 83.0% | $0.053 |
 | Kappa v19-lt + GPT-6.2 Sol (v19 without web-search and goal tools) | low | 275, 277 | 82.9% | $0.045 |
 | Kappa v16-lt + GPT-6.2 Sol (guidance in the system part, no web or goal tools) | low | 277, 275 | 82.9% | $0.038 |
@@ -37,6 +39,9 @@ from $0.063 to $0.072). Pass counts are unchanged.
 | Kappa v11-lean + GPT-6.1 Terra | low | 278 | 83.5% | price unconfirmed |
 | **Kappa v11/v12-lean + GPT-6 Luna** | medium | 244, 257, 252 | 75.4% | **$0.010** |
 | Kappa v11-lean + GPT-6 Luna | xhigh | 256 | 76.9% | $0.015 |
+| Kappa v12-lean + Gemini 4 Hydrogen | low | 253, 253 | 76.0% | $0.072 |
+| Antigravity CLI + Gemini 4 Hydrogen (control) | medium | 231 | 69.4% | $0.143 |
+| Antigravity CLI + Gemini 4 Hydrogen (control) | low | 206, 198 | 60.7% | $0.067 |
 | Kappa v12-lean + GPT-6 Luna | low | 203 | 61.0% | $0.005 |
 | Kappa v11-lean + GPT-6 Luna | low | 189, 197 | 58.0% | $0.005 |
 | Codex + GPT-6 Luna (control) | low | 134 | 40.2% | $0.006 |
@@ -168,12 +173,13 @@ cached tokens in the run header. What the runs showed:
 | `sysguide` | Codex only: guidance (ungated) appended to the base instructions file, in the system part |
 | `leantools` | Codex only: no hosted web-search tool and no goal tools (3,096 tokens of every request) |
 | `httponly` | Codex only: a provider entry without WebSocket support, to reproduce the v14 and v15 runs |
+| `foreground` | A note to run every command in the foreground and not end a reply while one is running; in the Gemini profiles `g1` and `g1-verify` (v12 text without `lean`). It did not reduce the Antigravity CLI's timeouts |
 | `visual`, `cleanup`, `time` | Render-and-look guidance, scratch files under /tmp/kappa, a stated time budget |
 
 `gdcheck` commands: `project`, `scene` (tree, stored properties with enum and flag names, warnings first),
 `scripts`, `run`, `doc`, `shot`, `exec`, `trace` (object colour, boxes, extreme points and outline polygon from image
 pixels, converted to a sprite's parent space), `sheet` (sprite-sheet frame grid with empty, duplicate and mirrored
-cells), `anim` (every animation track and key with warnings), `glsl-import` (rebuilds `.glsl` imports that headless
+cells; with `--grid` it infers the gap of an atlas whose cells are separated, or takes `--sep`), `anim` (every animation track and key with warnings), `glsl-import` (rebuilds `.glsl` imports that headless
 imports mark invalid; the only command that writes into the project). `project` also reports references that match
 a file only with different capitalisation.
 
@@ -205,7 +211,7 @@ about 180 plausible wrong solutions fail. The second batch imitates the benchmar
 projects, tutorial-style wording, tests that instance scenes twice and call methods directly, and 12 tasks that need
 judgement from generated images.
 
-| System (GPT-6.2 Sol, low unless noted) | Batch 1 (36) | Batch 2 (36) | Cost per task (batch 2) |
+| System (GPT-6.2 Sol at low effort unless another model or effort is named) | Batch 1 (36) | Batch 2 (36) | Cost per task (batch 2) |
 |---|---|---|---|
 | Codex (control) | 35, 35 | 36, 33 | $0.083 |
 | Codex (control), xhigh | 36 | 36 | $0.22 |
@@ -216,6 +222,10 @@ judgement from generated images.
 | Kappa v16-key (shared cache key) | | 36, 35 | $0.054 |
 | **Kappa v19** (shared cache) | | 36, 36 | **$0.050** |
 | Kappa v19-lt | | 36, 34 | $0.046 |
+| Antigravity CLI + Gemini 4 Hydrogen (control), low | | 34, 35 | $0.075 |
+| Kappa v12-lean + Gemini 4 Hydrogen, low | | 35, 36 | $0.078 |
+| Antigravity CLI + Gemini 4 Hydrogen (control), medium | | 34 | $0.162 |
+| Kappa g1 + Gemini 4 Hydrogen, medium | | 35, 35 | $0.159 |
 
 - On fair, fully specified tasks the plain agent already passes about 96%, so the harness adds little there beyond
   lower cost: about 11% lower with `v12-lean`, about 40% lower with `v19` (72 of 72 in two runs). Most of its
@@ -225,14 +235,40 @@ judgement from generated images.
   sheet with padding, and v10-lean trusted it (task 1127, 0 of 2). v11 measures sprite spacing, allows padding, and
   labels the grid as a guess; it passes 1127 in both runs and keeps the benchmark score (278 mean).
 
-## Gemini (runtime written; no benchmark run yet)
+## Gemini (Antigravity CLI on Vertex AI)
 
-Status on 2026-11-30: the runtime below is in place and its plumbing was exercised with a placeholder key (the
-request reached Google's API and came back "API key not valid"). No task has been run, because no Gemini API key was
-available. Nothing in this section is a result.
+Gemini 4 Hydrogen with the harness at medium effort passes 277 and 276 of 333, level with GPT-6.2 Sol, at $0.132 per
+task. All runs: Antigravity CLI (`agy`) 1.5.20, Vertex AI global endpoint, 2026-11-30. The full diagnosis is in
+`../gdb-diag/reports/gemini.md`.
 
-Current models suited to agentic coding, from Google's model and pricing pages read 2026-11-30 (USD per million
-tokens, standard tier; all have a 1,048,576-token context and 65,536 output tokens by default):
+| Arm | Effort | Passed of 333 | Held-out (36) | Cost per task | Seconds per task |
+|---|---|---|---|---|---|
+| Plain `agy` (`KAPPA_PROFILE=none`) | low | 206, 198 | 34, 35 | $0.067 | 36 |
+| `v12-lean` | low | 253, 253 | 35, 36 | $0.072 | 55 |
+| Plain `agy` | medium | 231 | 34 | $0.143 | 84 |
+| **`g1`** | medium | 277, 276 | 35, 35 | $0.132 | 96 |
+
+- **The harness adds about 51 tasks at low effort and 46 at medium.** Low: 60 gained and 13 lost in the first paired run. Medium:
+  50 gained and 4 lost, then 51 and 6 (exact McNemar p < 0.001 each).
+- **Effort is what closes the gap to GPT.** At low effort Gemini reads the same guidance and uses the tools but
+  applies less of it: a tree-wide group lookup the guidance warns against (10 of 11 card-drag tasks failed at least
+  once), a flag value of 3 reported as "Fill", an enum written from memory. Medium effort gained 24 tasks and lost
+  none against low in the first paired runs. A review pass (`g1-verify`) gained nothing on the 36-task screening split (31 of 72 with and
+  without it; medium effort 59 and 61).
+- **Against GPT-6.2 Sol with the same guidance** (two runs each): expected passes 276.5 against 278.5. Three tasks
+  fail both Gemini runs and pass both GPT runs (0068, 0177, 0264); two go the other way (0132, 0185).
+- **Cost.** At medium, 46% is uncached input and 42% output. The CLI sends about 3,000 uncached tokens with every
+  request and has no setting for a cache key, a system prompt or a shorter tool list, so the Codex prefix work does
+  not carry over. GPT `v19` does the same score for $0.048.
+- **A tool fault found on the way**: `gdcheck sheet --grid` cut a tile atlas with 1 px separation as if it had none,
+  and the agent marked the wrong columns; the plain control got those tasks right. The tool now infers the gap. GPT
+  `v19` on the 22 tile tasks passes 19 and 19 with the fix, as before.
+- **Timeouts**: 9 of 1,332 harness task-runs stopped at the limit, all on one image-measurement family that GPT
+  also fails. The CLI moves a slow command to a background task and then waits on it; the `foreground` note in `g1`
+  did not prevent this.
+
+Models and list prices, from Google's model and pricing pages read 2026-11-30 (USD per million tokens, standard
+tier; all have a 1,048,576-token context and 65,536 output tokens by default). Only Hydrogen was run.
 
 | Model | Google's description | Input | Cached input | Output | Thinking levels (default) |
 |---|---|---|---|---|---|
@@ -242,29 +278,26 @@ tokens, standard tier; all have a 1,048,576-token context and 65,536 output toke
 | `gemini-4-hydrogen` | everyday coding; the only Gemini 4 model with a free tier | $1.50 | $0.075 | $7.50 | low to xhigh (high) |
 | `gemini-3.8-flash` | most capable Flash model | $0.75 to 2026-12-31, then $1.50 | $0.075, then $0.15 | $3.75, then $7.50 | low, medium, high (medium) |
 
-Google's thinking guide recommends Hydrogen and Neon as the default for coding, agentic execution and tool calling,
-and Carbon for the hardest debugging and design. Caching is implicit only on Gemini 4 (minimum 4,096 tokens; in an
-agent loop a request must add at least 2,050 tokens for the previous one to be read from cache). Hydrogen is the
-closest price match to GPT-6.2 Sol, so it is the first model to run.
+How it runs:
 
-- **Runtime**: Google's Antigravity CLI (`agy`, 1.5.20). gemini-cli (0.71.1) is still published, but its README says
-  it is not tuned for Gemini 4, and Google moved its other users to `agy` in June 2026. `KappaSolver` picks this
-  runtime for any model whose name starts with `gemini`: `agy --print PROMPT --output-format stream-json --model
-  gemini-4-hydrogen-low --settings {...}`. A model is named by a slug that carries the effort. Settings are passed
-  for the session only (`modelProvider: gemini`, which makes `agy` use `GEMINI_API_KEY`), so nothing is written to a
-  user's own configuration. Token usage and the conversation ID come from the `result` event; a second stage resumes
-  with `--conversation`.
-- **Confinement**: `_runtime_agent` maps a Gemini model to the existing `gemini-cli` confinement entry, which already
-  allows `generativelanguage.googleapis.com` and passes `GEMINI_API_KEY`. With a refusing proxy, `agy` tried only
-  that host and `play.googleapis.com` (telemetry, left blocked). Inside the sandbox the runtime denies URL reads, the
-  browser and MCP (`permissions.deny`), as the benchmark's gemini-cli policy denies its web tools. `agy` has no
-  setting that removes tools from the model's list and no system-prompt override; instruction files (`AGENTS.md`,
-  `~/.gemini/GEMINI.md`) are the only other place for guidance.
-- **Control**: `KAPPA_PROFILE=none` with a Gemini model runs plain `agy` with the benchmark's own prompt. The
-  benchmark's gemini-cli solver needs `--skip-trust` to run headless with gemini-cli 0.71.
-- **To run** (once a key is exported as `GEMINI_API_KEY` in the launching shell and `agy` is on the sandbox's PATH,
-  for example in `/usr/local/bin`): `MODEL=gemini-4-hydrogen EFFORT=low SPLIT=smoke kappa/run_arms.sh g1 kappa:none@s1
-  kappa:v12-lean@s1`.
+- **Runtime**: `KappaSolver` picks `agy` for any model whose name starts with `gemini`: `agy --print PROMPT
+  --output-format stream-json --model gemini-4-hydrogen-medium --settings {...}`. A model is named by a slug that
+  carries the effort. gemini-cli (0.71.1) is still published, but its README says it is not tuned for Gemini 4.
+  Settings are passed for the session only, so nothing is written to a user's configuration. A second stage resumes
+  with `--conversation`. The CLI reports uncached input and cache reads separately; the solver adds them so its
+  records match the other runtimes.
+- **Credentials**: Vertex AI through Application Default Credentials (`AGY_ADC_AUTH=true`). Where service-account
+  key files are not allowed, `kappa/vertex_token_push.sh loop` on the workstation writes a one-hour token for a
+  service account that holds only `roles/aiplatform.user` to `~/.config/kappa-gdb/vertex_token.json` on the VM every
+  15 minutes. The benchmark stages that file in each solver's private home, and `kappa/vertex_adc.py` serves it on
+  loopback in the shape of the metadata server, the last step of the credential search. With no token file the
+  runtime uses `GEMINI_API_KEY` (`modelProvider: gemini`); that path reached Google's API but was not run on a task.
+- **Confinement**: a Gemini model maps to the existing `gemini-cli` entry plus `aiplatform.googleapis.com`. The CLI
+  also tries `play.googleapis.com` (telemetry), `www.googleapis.com` and `raw.githubusercontent.com`; the proxy
+  refuses them without effect. Inside the sandbox the runtime denies URL reads, the browser and MCP
+  (`permissions.deny`). `agy` must be on the sandbox's PATH (`/usr/local/bin/agy` on the VM).
+- **To run**: start the token loop, then `MODEL=gemini-4-hydrogen EFFORT=medium SPLIT=all PARALLEL=14
+  kappa/run_arms.sh q1 kappa:g1@a1 kappa:none@a1`.
 
 ## Visual judging
 
@@ -280,12 +313,17 @@ finished ones), so it is not part of the solving loop.
 - `kappa/compare.py`: summaries, paired comparisons (`--vs`), per-split breakdown (`--by-split`), failures (`--fails`).
 - `kappa/regress.py --a RUNS --b RUNS`: per-task pass-rate changes between two groups of runs.
 - `kappa/splits/`: `all`, `dev`, `val`, `test`, `hard` (tasks v1 failed in at least 2 of 7 runs), and `sens` (19
-  tasks whose result changed between v12 and the shared-cache profiles, for cheap repeat checks).
+  tasks whose result changed between v12 and the shared-cache profiles, for cheap repeat checks), `gsens` (36 tasks
+  Gemini failed and GPT passed, for screening Gemini variants) and `tiles` (22 tile tasks, for checking `gdcheck
+  sheet`).
+- `kappa/vertex_token_push.sh loop`: keeps the Vertex AI token on the VM fresh while Gemini runs are in progress.
 
 ## Limits
 
 - Scores after v3 are tuned on the full benchmark (see above).
 - Claude runs use a Claude Max subscription; their costs are list-price estimates from token counts.
+- Gemini was run with one model (Hydrogen), one control run at medium effort, and prices taken from the Gemini API
+  list, not from a Vertex AI bill. A Gemini run stops authenticating within an hour if the token loop stops.
 - The shared prompt cache depends on undocumented Codex behaviour (its WebSocket message format and the
   `openai_base_url` setting, codex-cli 0.172.0) and on OpenAI's cache rules as documented on 2026-11-30. The relay
   falls back to passing requests through unchanged if a message does not parse, and the run header's `requests` and
