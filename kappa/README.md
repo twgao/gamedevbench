@@ -1,52 +1,65 @@
 # Kappa harness for GameDevBench
 
-Kappa is a thin harness around a vendor agent runtime (Codex CLI or Claude Code). The model and its built-in tools
-are the runtime's own. Kappa changes what the agent is told, gives it one inspection command (`gdcheck`), and, for
-Codex, can replace the vendor's long base prompt with a compact one. It is registered as `--agent kappa` and runs under
-the benchmark's strict confinement like the runtime it drives.
+Kappa is a thin harness around a vendor agent runtime (Codex CLI, Claude Code, or Google's Antigravity CLI for
+Gemini). The model and its built-in tools are the runtime's own. Kappa changes what the agent is told, gives it one
+inspection command (`gdcheck`), and, for Codex, can replace the vendor's long base prompt with a compact one and
+share the provider's prompt cache across tasks. It is registered as `--agent kappa` and runs under the benchmark's
+strict confinement like the runtime it drives.
 
 ```bash
-KAPPA_PROFILE=v6-lean uv run gamedevbench --agent kappa --model gpt-6.2-sol --effort low \
-  --use-runtime-video --parallel 8 --run-name kappa_v6_lean run --task-list kappa/splits/all.yaml
+KAPPA_PROFILE=v19 uv run gamedevbench --agent kappa --model gpt-6.2-sol --effort low \
+  --use-runtime-video --parallel 8 --run-name kappa_v19 run --task-list kappa/splits/all.yaml
 KAPPA_PROFILE=v5-claude uv run gamedevbench --agent kappa --model claude-opus-5-5 --effort medium ...
 ```
 
 ## Results (all 333 tasks)
 
 Godot 4.4.1, Linux, `strict-v1` confinement, 600-second solver limit, one attempt per task. Costs are recomputed from
-token counts at list prices (OpenAI and Anthropic, read 2026-11-27/29); the runner's own Claude cost double-counted
-resumed sessions and is not used.
+token counts at list prices (Anthropic read 2026-11-29, OpenAI read 2026-11-30); the runner's own Claude cost
+double-counted resumed sessions and is not used.
+
+**Cost correction, 2026-11-30.** Earlier versions of this table priced all uncached GPT input at the input rate.
+From GPT-5.6 on, OpenAI bills input that is written to the prompt cache at a separate rate, 1.25 times the input
+rate ($2.50 per million tokens for GPT-6.2 Sol), and Codex writes nearly all of its uncached input (99.8% where the
+count was recorded). Every GPT cost below uses the write rate, which raises the old figures by about 14% (v12-lean
+from $0.063 to $0.072). Pass counts are unchanged.
 
 | System | Effort | Passed of 333 (runs) | Mean | Cost per task |
 |---|---|---|---|---|
 | **Kappa v8-claude + Claude Opus 5.5** | high | 281 | 84.4% | $0.21 |
-| **Kappa v12-lean + GPT-6.2 Sol** | low | 279, 278 | 83.6% | **$0.063** |
-| Kappa v11-lean + GPT-6.2 Sol | low | 277, 279 | 83.5% | $0.059 |
+| **Kappa v19 + GPT-6.2 Sol** (shared prompt cache) | low | 278, 277 | 83.3% | **$0.048** |
+| Kappa v16-key + GPT-6.2 Sol (v12 prompts, shared cache key only) | low | 277, 276 | 83.0% | $0.053 |
+| Kappa v19-lt + GPT-6.2 Sol (v19 without web-search and goal tools) | low | 275, 277 | 82.9% | $0.045 |
+| Kappa v16-lt + GPT-6.2 Sol (guidance in the system part, no web or goal tools) | low | 277, 275 | 82.9% | $0.038 |
+| Kappa v16-sys + GPT-6.2 Sol (guidance in the system part) | low | 277 | 83.2% | $0.042 |
+| Kappa v12-lean + GPT-6.2 Sol | low | 279, 278 | 83.6% | $0.072 |
+| Kappa v11-lean + GPT-6.2 Sol | low | 277, 279 | 83.5% | $0.068 |
 | Kappa v11-lean + GPT-6.1 Terra | low | 278 | 83.5% | price unconfirmed |
-| **Kappa v11/v12-lean + GPT-6 Luna** | medium | 244, 257, 252 | 75.4% | **$0.009** |
-| Kappa v11-lean + GPT-6 Luna | xhigh | 256 | 76.9% | $0.014 |
+| **Kappa v11/v12-lean + GPT-6 Luna** | medium | 244, 257, 252 | 75.4% | **$0.010** |
+| Kappa v11-lean + GPT-6 Luna | xhigh | 256 | 76.9% | $0.015 |
 | Kappa v12-lean + GPT-6 Luna | low | 203 | 61.0% | $0.005 |
 | Kappa v11-lean + GPT-6 Luna | low | 189, 197 | 58.0% | $0.005 |
 | Codex + GPT-6 Luna (control) | low | 134 | 40.2% | $0.006 |
-| Kappa v10-lean + GPT-6.2 Sol | low | 279, 277 | 83.5% | $0.060 |
-| Kappa v10-lean + GPT-6.2 Astra | low | 277 | 83.2% | $0.24 |
-| Kappa v8-lean + GPT-6.2 Sol | low | 277, 279 | 83.5% | $0.062 |
-| Kappa v8-lean + GPT-6.2 Sol | xhigh | 279 | 83.8% | $0.17 |
+| Kappa v10-lean + GPT-6.2 Sol | low | 279, 277 | 83.5% | $0.069 |
+| Kappa v10-lean + GPT-6.2 Astra | low | 277 | 83.2% | $0.28 |
+| Kappa v8-lean + GPT-6.2 Sol | low | 277, 279 | 83.5% | $0.071 |
+| Kappa v8-lean + GPT-6.2 Sol | xhigh | 279 | 83.8% | $0.19 |
+| Kappa v14-key, v14-first, v14-sys + GPT-6.2 Sol (shared cache over HTTP; see below) | low | 273; 276; 271, 273 | | $0.046; $0.047; $0.035 |
 | Kappa v8-claude + Claude Opus 5.5 | medium | 277 | 83.2% | $0.19 |
 | Kappa v8-claude + Claude Sonnet 5.5 | high | 273 | 82.0% | $0.088 |
 | Kappa v7-claude + Claude Opus 5.5 | medium | 278 | 83.5% | $0.18 |
-| Kappa v7-lean + GPT-6.2 Sol | low | 275, 275 | 82.6% | $0.064 |
+| Kappa v7-lean + GPT-6.2 Sol | low | 275, 275 | 82.6% | $0.074 |
 | Kappa v5-claude + Claude Opus 5.5 | medium | 276 | 82.9% | $0.18 |
-| Kappa v6-lean + GPT-6.2 Sol | low | 267, 274 | 81.2% | $0.067 |
-| Kappa v4 + GPT-6.2 Sol | low | 272, 269 | 81.2% | $0.093 |
+| Kappa v6-lean + GPT-6.2 Sol | low | 267, 274 | 81.2% | $0.077 |
+| Kappa v4 + GPT-6.2 Sol | low | 272, 269 | 81.2% | $0.106 |
 | Kappa v7-claude + Claude Sonnet 5.5 | high | 265 | 79.6% | $0.088 |
-| Kappa v3 + GPT-6.2 Sol | xhigh | 269, 273 | 81.4% | $0.23 |
+| Kappa v3 + GPT-6.2 Sol | xhigh | 269, 273 | 81.4% | $0.25 |
 | Kappa v5-claude + Claude Sonnet 5.5 | high | 261 | 78.4% | $0.087 |
 | Kappa v3 + Claude Opus 5.5 | medium | 264 | 79.3% | $0.14 |
-| Kappa v1 + GPT-6.2 Sol | xhigh | 250, 250, 248 | 74.9% | $0.21 |
-| Kappa v1 + GPT-6.2 Sol | low | 246, 237 | 72.5% | $0.088 |
-| Codex + GPT-6.2 Sol (control) | xhigh | 228, 233 | 69.2% | $0.21 |
-| Codex + GPT-6.2 Sol (control) | low | 210, 208 | 62.8% | $0.070 |
+| Kappa v1 + GPT-6.2 Sol | xhigh | 250, 250, 248 | 74.9% | $0.23 |
+| Kappa v1 + GPT-6.2 Sol | low | 246, 237 | 72.5% | $0.100 |
+| Codex + GPT-6.2 Sol (control) | xhigh | 228, 233 | 69.2% | $0.23 |
+| Codex + GPT-6.2 Sol (control) | low | 210, 208 | 62.8% | $0.081 |
 | Claude Code + Claude Opus 5.5 (control) | medium | 214 | 64.3% | $0.30 |
 
 Published leaderboard top when this was written: 70.6% (about 235), Claude Code with Claude Opus 5.5. The reference
@@ -58,20 +71,78 @@ solutions validate 331 of 333 (0051 and 0052 fail on Linux), matching the author
   Opus 5.5, Sonnet 5.5 and GPT-6.2 Sol on those tasks, at $0.46 per task; Claude Haiku 5.5 (medium) passed 122 of 161
   (about 12 points lower) at $0.008 per task. Both runs stopped when the subscription's OAuth token expired.
 - Smaller models gain more from the harness: GPT-6 Luna goes from 134 (plain Codex) to about 193 at low effort and
-  about 251 at medium effort (75%, about 90% of Sol's score at 15% of its cost; Luna prices from third-party listings,
-  cached input assumed at 10%). GPT-6.1 Terra matches Sol.
+  about 251 at medium effort (75%, about 90% of Sol's score at about 20% of v19's cost; Luna prices now read from
+  OpenAI's price list). GPT-6.1 Terra matches Sol.
 - `v12` adds a no-change guard (a run that changes no file is resumed once to compare every stated value; it never
   fired for Sol) and `gdcheck scene` warnings for [node] header keys the engine ignores and Control presets whose stored
   anchors or grow directions disagree (1 warning across 451 reference scenes).
 - Tried and dropped: batching shell steps (v9: 21% fewer commands, same cost, -3.5 tasks); a rule that `extents`
   store half-sizes (v13: no change for Luna or Sol); a second verify pass for GPT (no gain, about 2x cost).
-- Recommended: `v12-lean` with GPT-6.2 Sol at low effort for score per dollar (83.6% at about $0.06 per task), or with
-  GPT-6 Luna at medium effort for the lowest cost (75% at about $0.009); `v8-claude` with
-  Claude Opus 5.5 at high effort for the top score (84.4%). GPT xhigh scores the same as low on v8 (279 each).
+- Recommended: `v19` with GPT-6.2 Sol at low effort for score per dollar (83.3% at about $0.048 per task, a third
+  less than `v12-lean` at the same score), or `v12-lean` with GPT-6 Luna at medium effort for the lowest cost (75% at
+  about $0.010; the shared cache has not been run with Luna); `v8-claude` with Claude Opus 5.5 at high effort for the
+  top score (84.4%). GPT xhigh scores the same as low on v8 (279 each).
 - Effort matters little once the harness is in place: on v3, GPT xhigh beat low by about 4 tasks (271 against 266.8)
   at 2.4 times the cost, so low is the setting to use. `lean` cuts GPT cost by about 30%: v6-lean matched v4 (270.5
-  each) and v7-lean beat it (275) at $0.064 against $0.093 per task.
+  each) and v7-lean beat it (275) at $0.074 against $0.106 per task.
 - Repeat runs of one configuration differ by up to 7 tasks; single-run intervals are about ±4.5 points.
+
+## Sharing the prompt cache across tasks (v14 to v19)
+
+In `v12-lean`, 62% of the cost of a task was uncached input (about 18,000 tokens at the cache-write rate), and more
+than half of that was the first request, about 9,700 tokens that are nearly the same for every task: Codex's tools,
+the base prompt and the guidance. They were never cached, because Codex sends each conversation's ID as
+`prompt_cache_key` and the provider keeps a separate cache per key. Replaying one captured request showed it directly:
+the same prompt under another key had 0 cached tokens; under the same key, a different task had its whole shared
+prefix cached.
+
+`kappa/cache_proxy.py` is a loopback relay that the solver starts inside the sandbox and points Codex at
+(`openai_base_url`). It replaces the key with a stable one (per profile, model and effort, in 4 shards chosen by
+conversation), forwards everything else through the benchmark's provider proxy, and records each request's input and
+cached tokens in the run header. What the runs showed:
+
+| Profile (GPT-6.2 Sol, low) | What changed from v12-lean | Passed | Cost per task | First request cached | Commands per task |
+|---|---|---|---|---|---|
+| v12-lean | | 279, 278 | $0.072 | 0% | 10.5 |
+| v16-key | stable cache key | 277, 276 | $0.053 | 72% | 10.0 |
+| **v19** | key; guidance first with a cache breakpoint; test-scene block after the task | 278, 277 | **$0.048** | 94% | 9.9 |
+| v19-lt | v19 without web-search and goal tool text | 275, 277 | $0.045 | 92% | 9.9 |
+| v16-sys | key; guidance in the system part | 277 | $0.042 | 97% | 8.5 |
+| v16-lt | v16-sys without web-search and goal tool text | 277, 275 | $0.038 | 97% | 8.8 |
+| v14-key (HTTP) | stable key, Codex forced onto HTTP | 273 | $0.046 | 72% | 8.7 |
+| v14-sys (HTTP) | guidance in the system part, HTTP | 271, 273 | $0.035 | 97% | 7.1 |
+
+- **Keep Codex's WebSocket transport.** The first relay only spoke HTTP, so Codex fell back to HTTP POST. With
+  byte-identical prompts (v14-key) the agent then ran 18% fewer commands, used half the reasoning tokens and passed
+  273. The relay now carries the WebSocket and rewrites only the key inside each `response.create` message;
+  v16-key behaves like the native runs (10.0 commands per task against 10.0 to 10.6).
+- **The provider only caches at a few boundaries**: the end of the initial system (developer) block and the end of
+  the latest message. Guidance placed at the head of the user message was not shared (v14-first: 7,070 tokens of the
+  first request cached, the same as with the key alone) until the relay marked its end with an explicit breakpoint
+  (`prompt_cache_breakpoint` on the content block): then a different task had 10,820 of 10,861 tokens cached.
+- **Where the guidance sits changes how well it is followed.** In the system part it is fully cached, but the agent
+  ran 15% fewer commands and stopped following some rules. On 19 tasks whose results had changed, run 4 times per
+  arm (76 task runs each), the arms with v12's layout (guidance after the task text) passed 64, 62 and 60 (the key
+  alone, ungated guidance, no web tool); guidance in the system part passed 50 and 55; guidance first with a
+  breakpoint passed 63 and, without the web tool, 53. Repeat arms differ by about 4, so only the system placement is
+  clearly worse overall. One task shows the mechanism: an enemy must be removed once its health reaches zero, the
+  test waits one frame, and the rule "make a stated effect happen synchronously" was followed 16 times of 16 with
+  v12's layout and 4 of 16 when the test-scene block came before the task or sat in the system part (the agent
+  waited for the hurt animation to end). `v19` therefore puts the long, reference-like blocks first (cached) and
+  keeps the short test-scene block after the task (about 520 uncached tokens); it passed that task in both runs.
+- **Codex's unused tool text**: `codex debug prompt-input` does not show the hosted web-search tool (2,464 tokens)
+  or the three goal tools (632 tokens), so the earlier `lean` measurement missed them; they are 42% of the 7,366-token
+  static prefix on real requests. `leantools` turns both off. Once the prefix is cached this saves only about 7%, and
+  `v19-lt` averaged 1.5 fewer passes than `v19` (the enemy-removal task failed in both of its runs), so it is not in
+  the recommended profile. The agent searched the web in 7 to 11 of 333 tasks, in the cases read for Godot
+  documentation.
+- Per task, `v19` against the four v11/v12 runs: expected passes 277.5 against 278.2; no task fails in both v19 runs
+  that passed in all four baseline runs. By split against the first v12 run, v19 lost 0 to 2 tasks in `dev`, 0 or 1
+  in `val` and 0 in `test`.
+- Not pursued: rewriting the remaining tool text in the relay (about 1,000 tokens, all cached), and a direct
+  Responses API loop, which would give up Codex's tools and transport for no further saving in the shared part.
+- For a product with sporadic use the default 30-minute cache lifetime matters. OpenAI lists a 12-hour lifetime at
+  twice the 30-minute write price (`prompt_cache_options.ttl`); it was not tested here.
 
 ## Profiles and switches
 
@@ -91,6 +162,12 @@ solutions validate 331 of 333 (0051 and 0052 fail on Linux), matching the author
 | `lean` | Codex only: compact base instructions (`kappa/codex_base.md`), no skills, sub-agent or collaboration blocks; the per-request prefix drops from about 12.5k to 4.5k Codex tokens |
 | `cnative` | Claude only: keep Claude Code's own system prompt (preset plus one line) and offer only Bash/Read/Edit/Write/Glob/Grep; adds a short Claude-only block |
 | `verify-resume` | A second pass in the same session that checks every requirement against disk; on for Claude (`v5-claude`), off for GPT, where it gave no gain |
+| `cachekey` | Codex only: start `kappa/cache_proxy.py` and send a stable `prompt_cache_key`, so tasks share the cached prefix; adds per-request cache telemetry to the run header |
+| `guidefirst` + `breakpoint` | Guidance (ungated) at the head of the first message, its end marked as an explicit cache breakpoint by the relay |
+| `robustuser` | Keep the `robust` block after the task text instead of in the shared part |
+| `sysguide` | Codex only: guidance (ungated) appended to the base instructions file, in the system part |
+| `leantools` | Codex only: no hosted web-search tool and no goal tools (3,096 tokens of every request) |
+| `httponly` | Codex only: a provider entry without WebSocket support, to reproduce the v14 and v15 runs |
 | `visual`, `cleanup`, `time` | Render-and-look guidance, scratch files under /tmp/kappa, a stated time budget |
 
 `gdcheck` commands: `project`, `scene` (tree, stored properties with enum and flag names, warnings first),
@@ -130,19 +207,64 @@ judgement from generated images.
 
 | System (GPT-6.2 Sol, low unless noted) | Batch 1 (36) | Batch 2 (36) | Cost per task (batch 2) |
 |---|---|---|---|
-| Codex (control) | 35, 35 | 36, 33 | $0.073 |
-| Codex (control), xhigh | 36 | 36 | $0.20 |
-| Kappa v1 | 36 | 36, 35 | $0.09 |
-| Kappa v10-lean | 36, 36 | 34, 35 | $0.062 |
-| Kappa v11-lean | | 35, 36 | $0.061 |
-| Kappa v12-lean | | 35, 36 | $0.065 |
+| Codex (control) | 35, 35 | 36, 33 | $0.083 |
+| Codex (control), xhigh | 36 | 36 | $0.22 |
+| Kappa v1 | 36 | 36, 35 | $0.10 |
+| Kappa v10-lean | 36, 36 | 34, 35 | $0.071 |
+| Kappa v11-lean | | 35, 36 | $0.071 |
+| Kappa v12-lean | | 35, 36 | $0.074 |
+| Kappa v16-key (shared cache key) | | 36, 35 | $0.054 |
+| **Kappa v19** (shared cache) | | 36, 36 | **$0.050** |
+| Kappa v19-lt | | 36, 34 | $0.046 |
 
 - On fair, fully specified tasks the plain agent already passes about 96%, so the harness adds little there beyond
-  about 15% lower cost. Most of its +69-task gain on GameDevBench comes from handling what that benchmark leaves
-  unstated and how its tests exercise the work.
+  lower cost: about 11% lower with `v12-lean`, about 40% lower with `v19` (72 of 72 in two runs). Most of its
+  +69-task gain on GameDevBench comes from handling what that benchmark leaves unstated and how its tests exercise
+  the work.
 - The held-out set caught one regression the benchmark could not: `gdcheck sheet` guessed a 64x64 grid for an 80x64
   sheet with padding, and v10-lean trusted it (task 1127, 0 of 2). v11 measures sprite spacing, allows padding, and
   labels the grid as a guess; it passes 1127 in both runs and keeps the benchmark score (278 mean).
+
+## Gemini (runtime written; no benchmark run yet)
+
+Status on 2026-11-30: the runtime below is in place and its plumbing was exercised with a placeholder key (the
+request reached Google's API and came back "API key not valid"). No task has been run, because no Gemini API key was
+available. Nothing in this section is a result.
+
+Current models suited to agentic coding, from Google's model and pricing pages read 2026-11-30 (USD per million
+tokens, standard tier; all have a 1,048,576-token context and 65,536 output tokens by default):
+
+| Model | Google's description | Input | Cached input | Output | Thinking levels (default) |
+|---|---|---|---|---|---|
+| `gemini-4-carbon` | strongest reasoning model, for sustained agentic work | $4.00 from 2026-12-01 ($2.00 before) | $0.20 | $20.00 ($10.00 before) | low, medium, high (medium) |
+| `gemini-4-argon` | efficient frontier reasoning | $4.00 from 2026-12-01 ($2.00 before) | $0.20 | $20.00 ($10.00 before) | low, medium, high (medium) |
+| `gemini-4-neon` | frontier intelligence with fast task completion | $3.00 | $0.15 | $15.00 | low to xhigh (high) |
+| `gemini-4-hydrogen` | everyday coding; the only Gemini 4 model with a free tier | $1.50 | $0.075 | $7.50 | low to xhigh (high) |
+| `gemini-3.8-flash` | most capable Flash model | $0.75 to 2026-12-31, then $1.50 | $0.075, then $0.15 | $3.75, then $7.50 | low, medium, high (medium) |
+
+Google's thinking guide recommends Hydrogen and Neon as the default for coding, agentic execution and tool calling,
+and Carbon for the hardest debugging and design. Caching is implicit only on Gemini 4 (minimum 4,096 tokens; in an
+agent loop a request must add at least 2,050 tokens for the previous one to be read from cache). Hydrogen is the
+closest price match to GPT-6.2 Sol, so it is the first model to run.
+
+- **Runtime**: Google's Antigravity CLI (`agy`, 1.5.20). gemini-cli (0.71.1) is still published, but its README says
+  it is not tuned for Gemini 4, and Google moved its other users to `agy` in June 2026. `KappaSolver` picks this
+  runtime for any model whose name starts with `gemini`: `agy --print PROMPT --output-format stream-json --model
+  gemini-4-hydrogen-low --settings {...}`. A model is named by a slug that carries the effort. Settings are passed
+  for the session only (`modelProvider: gemini`, which makes `agy` use `GEMINI_API_KEY`), so nothing is written to a
+  user's own configuration. Token usage and the conversation ID come from the `result` event; a second stage resumes
+  with `--conversation`.
+- **Confinement**: `_runtime_agent` maps a Gemini model to the existing `gemini-cli` confinement entry, which already
+  allows `generativelanguage.googleapis.com` and passes `GEMINI_API_KEY`. With a refusing proxy, `agy` tried only
+  that host and `play.googleapis.com` (telemetry, left blocked). Inside the sandbox the runtime denies URL reads, the
+  browser and MCP (`permissions.deny`), as the benchmark's gemini-cli policy denies its web tools. `agy` has no
+  setting that removes tools from the model's list and no system-prompt override; instruction files (`AGENTS.md`,
+  `~/.gemini/GEMINI.md`) are the only other place for guidance.
+- **Control**: `KAPPA_PROFILE=none` with a Gemini model runs plain `agy` with the benchmark's own prompt. The
+  benchmark's gemini-cli solver needs `--skip-trust` to run headless with gemini-cli 0.71.
+- **To run** (once a key is exported as `GEMINI_API_KEY` in the launching shell and `agy` is on the sandbox's PATH,
+  for example in `/usr/local/bin`): `MODEL=gemini-4-hydrogen EFFORT=low SPLIT=smoke kappa/run_arms.sh g1 kappa:none@s1
+  kappa:v12-lean@s1`.
 
 ## Visual judging
 
@@ -157,11 +279,18 @@ finished ones), so it is not part of the solving loop.
   `kappa/run_contact_arms.sh`, which verifies the subscription account first.
 - `kappa/compare.py`: summaries, paired comparisons (`--vs`), per-split breakdown (`--by-split`), failures (`--fails`).
 - `kappa/regress.py --a RUNS --b RUNS`: per-task pass-rate changes between two groups of runs.
-- `kappa/splits/`: `all`, `dev`, `val`, `test`, and `hard` (tasks v1 failed in at least 2 of 7 runs).
+- `kappa/splits/`: `all`, `dev`, `val`, `test`, `hard` (tasks v1 failed in at least 2 of 7 runs), and `sens` (19
+  tasks whose result changed between v12 and the shared-cache profiles, for cheap repeat checks).
 
 ## Limits
 
 - Scores after v3 are tuned on the full benchmark (see above).
 - Claude runs use a Claude Max subscription; their costs are list-price estimates from token counts.
+- The shared prompt cache depends on undocumented Codex behaviour (its WebSocket message format and the
+  `openai_base_url` setting, codex-cli 0.172.0) and on OpenAI's cache rules as documented on 2026-11-30. The relay
+  falls back to passing requests through unchanged if a message does not parse, and the run header's `requests` and
+  `transports` fields show whether the cache and the WebSocket are still in use.
+- The 19-task `sens` split was chosen from tasks that had already changed, so its pass counts compare arms with each
+  other; they do not estimate the full benchmark.
 - The lean Codex prompt depends on a snapshot of the model catalog (`kappa/codex_catalog.json`, 2026-11-27); refresh it
   when the model changes.
