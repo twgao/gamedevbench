@@ -2407,7 +2407,7 @@ def _helper_anim(args, target, extra=None):
     return ctx, scene, data
 
 
-def _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out_path, title_rows=None):
+def _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out_path, title_rows=None, stride=None):
     """Draw the chosen cells on a checkerboard, magnified or reduced, each labelled. cells: {(c, r): info}."""
     from PIL import Image, ImageDraw, ImageFont
     ncols = cols if title_rows is None else min(len(row_list), 8)
@@ -2444,7 +2444,7 @@ def _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out_path,
             gx, gy = slot % ncols, slot // ncols
         x = margin + gap + gx * (dw + gap)
         y = gap + gy * (dh + gap + label_h) + label_h
-        x0, y0 = c * cw, r * ch
+        x0, y0 = c * (stride or (cw, ch))[0], r * (stride or (cw, ch))[1]
         cell = sheet.rgba.crop((x0, y0, x0 + cw, y0 + ch))
         if sheet.bg is not None:
             cell.putalpha(sheet.mask.crop((x0, y0, x0 + cw, y0 + ch)))
@@ -2466,7 +2466,7 @@ def _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out_path,
         for gy, r in enumerate(row_list):
             y = gap + gy * (dh + gap)
             draw.text((2, y + 2), "r%d" % r, fill=(255, 255, 255), font=font)
-            draw.text((2, y + 15), "y%d" % (r * ch), fill=(200, 200, 200), font=font)
+            draw.text((2, y + 15), "y%d" % (r * (stride or (cw, ch))[1]), fill=(200, 200, 200), font=font)
     canvas.save(out_path)
     return scale
 
@@ -2534,10 +2534,26 @@ def cmd_sheet(args):
     sheet = SheetImage(path)
     label = _res_label(project, path) if project else str(path)
     head = []
+    sep = None
     if args.grid:
         cols, rows = _parse_pair(args.grid, "--grid")
-        cw, ch = sheet.W // cols, sheet.H // rows
+        cw, ch = sheet.W // max(1, cols), sheet.H // max(1, rows)
         grid_from = "--grid"
+        fits = lambda g: (cols >= 1 and rows >= 1 and (sheet.W - (cols - 1) * g) % cols == 0
+                          and (sheet.H - (rows - 1) * g) % rows == 0 and sheet.W > (cols - 1) * g and sheet.H > (rows - 1) * g)
+        if args.sep is not None:
+            sep = args.sep if args.sep > 0 and fits(args.sep) else None
+            if args.sep > 0 and sep is None:
+                raise ToolFailure("a %dx%d grid with a %d px gap does not fill the %dx%d image exactly"
+                                  % (cols, rows, args.sep, sheet.W, sheet.H))
+        elif cols > 1 and rows > 1 and not fits(0):
+            gaps = [g for g in range(1, 9) if fits(g)]
+            sep = gaps[0] if len(gaps) == 1 else None  # the image is exactly CxR cells plus equal gaps: a padded atlas
+        if sep:
+            cw, ch = (sheet.W - (cols - 1) * sep) // cols, (sheet.H - (rows - 1) * sep) // rows
+            grid_from = "--grid, with a %d px gap between cells (%s): cell (col,row) starts at (col*%d, row*%d)" % (
+                sep, "--sep" if args.sep else "inferred, the image is exactly %dx%d cells of %dx%d plus %d px gaps; --sep 0 cuts without"
+                % (cols, rows, cw, ch, sep), cw + sep, ch + sep)
     elif args.cell:
         cw, ch = _parse_pair(args.cell, "--cell")
         cols, rows = sheet.W // cw, sheet.H // ch
@@ -2562,7 +2578,8 @@ def cmd_sheet(args):
     head.append("SHEET %s %dx%d, grid %dx%d (cols x rows), cell %dx%d, frame = row*%d + col; opaque = %s"
                 % (label, sheet.W, sheet.H, cols, rows, cw, ch, cols, sheet.describe_bg()))
     head.append("grid from " + grid_from)
-    if sheet.W % cw or sheet.H % ch or sheet.W != cols * cw or sheet.H != rows * ch:
+    sx, sy = cw + (sep or 0), ch + (sep or 0)  # distance from one cell's origin to the next
+    if not sep and (sheet.W % cw or sheet.H % ch or sheet.W != cols * cw or sheet.H != rows * ch):
         head.append("note: the cells cover %dx%d of the %dx%d image; the rest is ignored" % (cols * cw, rows * ch, sheet.W, sheet.H))
     if node_info and node_info.get("region"):
         head.append("note: the sprite has region_enabled with region %s; hframes/vframes divide that region, not the whole image"
@@ -2574,7 +2591,7 @@ def cmd_sheet(args):
     first_seen = {}
     for r in range(rows):
         for c in range(cols):
-            box = (c * cw, r * ch, (c + 1) * cw, (r + 1) * ch)
+            box = (c * sx, r * sy, c * sx + cw, r * sy + ch)
             count, _ = sheet.opaque(box)
             sig, mirror = sheet.signature(box) if count >= min_px else (None, None)
             stats[(c, r)] = (count, sig, mirror)
@@ -2593,7 +2610,7 @@ def cmd_sheet(args):
         for c in range(cols):
             index = r * cols + c
             count, sig, mirror = stats[(c, r)]
-            extra = ",".join(used.get((c * cw, r * ch), []))
+            extra = ",".join(used.get((c * sx, r * sy), []))
             if count == 0:
                 empties.append(index)
                 labels[(c, r)] = ("%d" % index, "empty", extra)
@@ -2615,17 +2632,17 @@ def cmd_sheet(args):
                 labels[(c, r)] = ("%d" % index, "", extra)
             parts.append(text)
         flush_empties()
-        line = "row %d y=%d: %s -> " % (r, r * ch, " ".join(parts))
+        line = "row %d y=%d: %s -> " % (r, r * sy, " ".join(parts))
         if valid:
             columns = [i - r * cols for i in valid]
-            line += "valid %s (%d) = Rect2(%d*col, %d, %d, %d) col %s" % (_ranges(valid), len(valid), cw, r * ch, cw, ch, _ranges(columns))
+            line += "valid %s (%d) = Rect2(%d*col, %d, %d, %d) col %s" % (_ranges(valid), len(valid), sx, r * sy, cw, ch, _ranges(columns))
             first_valid.append((r, valid[0]))
             if args.rows:
                 region_lines.append("row %d frame=[%s]" % (r, ", ".join(str(i) for i in valid)))
-                region_lines.append("  " + ", ".join("Rect2(%d, %d, %d, %d)" % (col * cw, r * ch, cw, ch) for col in columns))
+                region_lines.append("  " + ", ".join("Rect2(%d, %d, %d, %d)" % (col * sx, r * sy, cw, ch) for col in columns))
         else:
             line += "no valid frames"
-        users = [u for c in range(cols) for u in used.get((c * cw, r * ch), [])]
+        users = [u for c in range(cols) for u in used.get((c * sx, r * sy), [])]
         if users:
             line += "; used by " + _compress_users(users)
         lines.append(line)
@@ -2644,12 +2661,12 @@ def cmd_sheet(args):
                 out = out_dir / ("sheet-%s-first-%s.png" % (stem, stamp))
                 cells = [(i - r * cols, r) for r, i in first_valid]
                 scale = _contact_image(sheet, cells, cols, rows, cw, ch, [r for r, _ in first_valid], labels, out,
-                                       title_rows=["row %d f%d" % fv for fv in first_valid])
+                                       title_rows=["row %d f%d" % fv for fv in first_valid], stride=(sx, sy))
                 tail.append("image: %s  (first valid frame of each row, x%s, captioned row and frame, on a grey checkerboard)" % (out, _n(scale)))
         else:
             out = out_dir / ("sheet-%s-%s.png" % (stem, stamp))
             cells = [(c, r) for r in row_list for c in range(cols)]
-            scale = _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out)
+            scale = _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out, stride=(sx, sy))
             tail.append("image: %s  (cells x%s on a grey checkerboard; label = frame index, red = empty, yellow N=M dup, cyan NmM mirror%s)"
                         % (out, _n(scale), "; green = animations using the cell" if used else ""))
     except (OSError, ValueError) as exc:
@@ -3064,6 +3081,8 @@ def build_parser():
                                    "background. Read-only; --node starts the engine, the rest does not.")
     p.add_argument("image", nargs="?", help="res:// or file path of the image (default: the --node sprite's texture)")
     p.add_argument("--grid", metavar="COLSxROWS", help="number of columns and rows, e.g. 8x10")
+    p.add_argument("--sep", type=int, metavar="PX", help="with --grid: gap in pixels between neighbouring cells (a TileSet atlas "
+                                                         "separation); inferred when the image is exactly the cells plus equal gaps")
     p.add_argument("--cell", metavar="WxH", help="cell size in pixels, e.g. 64x64")
     p.add_argument("--node", metavar="res://scene.tscn:Path", help="take the grid (and default image) from this Sprite2D or AnimatedSprite2D")
     p.add_argument("--rows", metavar="A-B", help="only these rows (from 0, e.g. 2 or 2-4,6); also lists every Rect2 in full")

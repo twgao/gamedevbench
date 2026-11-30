@@ -271,6 +271,44 @@ class PureLogicTests(unittest.TestCase):
             self.assertAlmostEqual(brightness, 0.2126 * 10 + 0.7152 * 20 + 0.0722 * 30, places=3)
 
 
+class SheetGapTests(unittest.TestCase):
+    """`gdcheck sheet --grid` on an atlas whose cells are separated by a gap (needs Pillow, not the engine)."""
+
+    def run_sheet(self, cell_origins, size, *options):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Image.new("RGBA", size, (0, 0, 0, 0))
+            draw = ImageDraw.Draw(image)
+            for x, y in cell_origins:
+                draw.rectangle([x, y, x + 17, y + 17], fill=(200, 50, 50, 255))
+            image.save(os.path.join(tmp, "atlas.png"))
+            done = subprocess.run([sys.executable, str(GDCHECK), "sheet", os.path.join(tmp, "atlas.png"), *options],
+                                  capture_output=True, text=True, timeout=120, env=dict(os.environ, KAPPA_SCRATCH=tmp))
+        return done.stdout + done.stderr
+
+    def test_gap_is_inferred_when_cells_plus_gaps_fill_the_image(self):
+        # 6x4 cells of 18x18 with 1 px gaps; cells (0,0), (4,2) and (5,3) are filled.
+        out = self.run_sheet([(0, 0), (4 * 19, 2 * 19), (5 * 19, 3 * 19)], (6 * 18 + 5, 4 * 18 + 3), "--grid", "6x4")
+        self.assertIn("1 px gap between cells", out)
+        self.assertIn("cell (col,row) starts at (col*19, row*19)", out)
+        self.assertRegex(out, r"row 2 y=38: .*16:324\(dup0\) 17:empty")
+        self.assertIn("Rect2(19*col, 57, 18, 18) col 5", out)
+        self.assertNotIn("the rest is ignored", out)
+
+    def test_sep_zero_cuts_without_a_gap(self):
+        out = self.run_sheet([(0, 0), (4 * 19, 2 * 19)], (6 * 18 + 5, 4 * 18 + 3), "--grid", "6x4", "--sep", "0")
+        self.assertIn("the rest is ignored", out)
+        self.assertNotIn("gap between cells", out)
+
+    def test_exact_grid_is_unchanged(self):
+        out = self.run_sheet([(0, 0), (4 * 18, 2 * 18)], (6 * 18, 4 * 18), "--grid", "6x4")
+        self.assertNotIn("gap between cells", out)
+        self.assertIn("Rect2(18*col, 36, 18, 18) col 4", out)
+
+
 @unittest.skipUnless(GODOT, "Godot not found: set GODOT_EXEC_PATH or put `godot` on PATH")
 class EngineCase(unittest.TestCase):
     """Shared plumbing: a scratch directory, and a runner that proves the project was not touched."""
