@@ -22,10 +22,14 @@ PUBLISHED = {
     "published:astra": ROOT / "results/gpt6_astra_codex_runtime_video_high_full_333/final_results.json",
     "published:opus48": ROOT / "results/opus48_claude_code_runtime_video_full_333/final_results.json",
 }
-# USD per million tokens: (uncached input, cached input, output). OpenAI standard short-context, read 2026-11-27.
-PRICES = {"gpt-6-luna": (0.10, 0.01, 0.50),  # third-party listings, Oct 2026; cached input assumed at 10%; not confirmed
-          "gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
-          "gpt-6-astra": (10.0, 1.0, 50.0), "gpt-5.6-sol": (4.0, 0.40, 20.0)}
+# USD per million tokens: (uncached input, cached input, output, 30-minute cache write). OpenAI standard
+# short-context prices, read from developers.openai.com/api/docs/pricing on 2026-11-30. From GPT-5.6 on, input that
+# is written to the prompt cache is billed at the write rate (1.25x input), not the input rate; Codex writes
+# nearly all of its uncached input. Rows without a listed write price use 1.25x input, the documented rule.
+PRICES = {"gpt-6-luna": (0.10, 0.01, 0.50, 0.125),
+          "gpt-6.2-astra": (8.0, 0.40, 40.0, 10.0), "gpt-6.2-sol": (2.0, 0.10, 10.0, 2.50),
+          "gpt-6.1-sol": (2.0, 0.10, 10.0, 2.50), "gpt-6-astra": (10.0, 1.0, 50.0, 12.5),
+          "gpt-5.6-sol": (4.0, 0.40, 20.0, 5.0)}
 
 
 def load(name):
@@ -53,7 +57,10 @@ def cost(row):
         return row.get("cost_usd") or 0.0
     cached = min(row.get("cache_read_tokens", 0) or 0, row.get("input_tokens", 0) or 0)
     fresh = (row.get("input_tokens", 0) or 0) - cached
-    return (fresh * price[0] + cached * price[1] + (row.get("output_tokens", 0) or 0) * price[2]) / 1e6
+    # Runs recorded before the write count was kept: all uncached input was written (99.8% where it was recorded).
+    written = min(row.get("cache_write_tokens") or fresh, fresh)
+    return ((fresh - written) * price[0] + written * price[3] + cached * price[1]
+            + (row.get("output_tokens", 0) or 0) * price[2]) / 1e6
 
 
 def summary(name, rows):
