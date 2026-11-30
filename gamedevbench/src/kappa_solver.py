@@ -8,6 +8,7 @@ The model, its tools and its file access are the vendor runtime's. Kappa adds, b
   cleanup  scratch space outside the project, and removal of leftover scratch files
   time     a stated time budget and an internal deadline
   verify   a second pass that re-checks the work from disk (resume the session, or a fresh reviewer)
+  lean     a compact Codex system prompt and no unused Codex prompt blocks, to cut the prefix re-sent per request
 
 The switch set comes from the KAPPA_PROFILE environment variable so two runs can differ in exactly one
 switch. `none` reproduces the vendor solver's behaviour and is the control for every comparison.
@@ -39,11 +40,31 @@ PROFILES = {
     "v0": {"guide", "gdcheck", "visual", "cleanup", "time"},
     "v1": {"guide", "robust", "gdcheck", "visual", "cleanup", "time"},
     "v2": {"guide", "robust", "gdcheck", "selftest", "visual", "cleanup", "time"},
+    "v3": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time"},
+    "v4": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time"},  # v3 switches, round-2 text and tools
+    "v4-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},
+    "v5": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time"},  # v4 switches, round-3 text and tools
+    "v5-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},
+    "v5-claude": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "cnative", "verify-resume"},
+    "v6": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time"},  # v5 + case check, enum line Claude-only
+    "v6-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},
+    "v6-claude": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "cnative", "verify-resume"},
+    "v7": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time"},  # v6 + condition-only line
+    "v7-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},
+    "v7-claude": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "cnative", "verify-resume"},
+    "v8-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},  # v7 + round-3 text
+    "v8-claude": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "cnative", "verify-resume"},
+    "v9-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean"},  # v8 + batch-steps line (dropped)
+    "v10-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate"},  # v8 text, topic-gated
+    "v11-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate"},  # v10 + sheet grid fix
+    "v11-lean-verify": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "verify-resume"},
+    "v12-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange"},  # v11 + no-change guard + scene warnings
+    "v13-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange"},  # v12 + half-size extents line (no effect; text removed again)
     "guide-robust": {"guide", "robust", "visual", "cleanup", "time"},
     "v0-verify": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-resume"},
     "v0-review": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-fresh"},
 }
-KNOWN_FEATURES = {"guide", "robust", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh"}
+KNOWN_FEATURES = {"guide", "robust", "craft", "trace", "cnative", "gate", "nochange", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh", "lean"}
 RESERVE_SECONDS = 20          # kept back for cleanup and writing the result
 MIN_VERIFY_SECONDS = 100      # skip the second pass when less than this remains
 VERIFY_SHARE = 0.30           # share of the budget held for the second pass
@@ -54,6 +75,15 @@ CODEX_DISABLED_FEATURES = (
     "enable_mcp_apps", "image_generation", "in_app_browser", "memories", "plugins", "remote_plugin",
     "standalone_web_search",
 )
+# `lean` (verified with `codex debug prompt-input` on codex-cli 0.172.0). The instructions file replaces Codex's
+# ~5.4k-token base instructions. The catalog is the live gpt-6.2-sol entry with `multi_agent_version` and
+# `experimental_supported_tools` cleared, which drops the sub-agent role, mode and tools, the async user-input and
+# message tools and the clock tools; it is used only for models it lists. The other settings drop the skills list
+# and the collaboration-mode block; disabling multi_agent drops the deferred sub-agent namespace.
+LEAN_INSTRUCTIONS = KAPPA_ROOT / "codex_base.md"
+LEAN_CATALOG = KAPPA_ROOT / "codex_catalog.json"
+LEAN_CODEX_CONFIG = ("skills.include_instructions=false", "include_collaboration_mode_instructions=false")
+LEAN_CODEX_DISABLED_FEATURES = ("multi_agent",)
 
 
 def parse_profile(value: Optional[str]) -> tuple[str, set]:
@@ -65,6 +95,20 @@ def parse_profile(value: Optional[str]) -> tuple[str, set]:
     if unknown:
         raise ValueError(f"Unknown KAPPA_PROFILE switches: {sorted(unknown)}")
     return name, features
+
+
+def _lean_codex_options(model: Optional[str]) -> list:
+    """Global Codex options for the `lean` switch. Paths are inside the package, which the sandbox mounts in place."""
+    options = []
+    for feature in LEAN_CODEX_DISABLED_FEATURES:
+        options.extend(["--disable", feature])
+    options.extend(["-c", f"model_instructions_file={json.dumps(str(LEAN_INSTRUCTIONS))}"])
+    catalog = json.loads(LEAN_CATALOG.read_text(encoding="utf-8"))
+    if model and model in {entry.get("slug") for entry in catalog.get("models", [])}:
+        options.extend(["-c", f"model_catalog_json={json.dumps(str(LEAN_CATALOG))}"])
+    for setting in LEAN_CODEX_CONFIG:
+        options.extend(["-c", setting])
+    return options
 
 
 def _add_usage(total: TokenUsage, part: Optional[TokenUsage]) -> None:
@@ -93,6 +137,7 @@ class KappaSolver(BaseSolver):
         self.effort = effort
         self.runtime = "claude" if (model or "").lower().startswith("claude") else "codex"
         self.profile_name, self.features = parse_profile(os.environ.get("KAPPA_PROFILE"))
+        self._claude_costs = {}
         self.confined = os.environ.get("GAMEDEVBENCH_CONFINED") == "1"
         self.log: list[dict] = []
 
@@ -116,6 +161,7 @@ class KappaSolver(BaseSolver):
 
         workspace = Path.cwd()
         before = self._snapshot(workspace)
+        digest_before = self._digest(workspace) if "nochange" in self.features else None
         SCRATCH.mkdir(parents=True, exist_ok=True)
         environment = dict(os.environ)
         if "gdcheck" in self.features:
@@ -151,6 +197,16 @@ class KappaSolver(BaseSolver):
             rate_limited |= verify["rate_limited"]
         elif wants_verify:
             messages.append("verify: skipped")
+
+        if "nochange" in self.features and stage.get("session") and stage["status"] == "completed" \
+                and self._digest(workspace) == digest_before:
+            left = remaining()
+            if left is None or left >= MIN_VERIFY_SECONDS:
+                nudge = self._run_stage("nochange", prompts.NOCHANGE_RESUME.format(instruction=instruction), environment,
+                                        left, session=stage["session"])
+                _add_usage(usage, nudge["usage"]); cost += nudge["cost"]
+                messages.append(f"nochange(resume): {nudge['status']}"); outputs.append(nudge["stdout"])
+                rate_limited |= nudge["rate_limited"]
 
         removed = self._cleanup(workspace, before) if "cleanup" in self.features else []
         if removed:
@@ -199,6 +255,8 @@ class KappaSolver(BaseSolver):
         if self.confined:
             for feature in CODEX_DISABLED_FEATURES:
                 command.extend(["--disable", feature])
+        if "lean" in self.features:
+            command.extend(_lean_codex_options(self.model))
         command.extend(["-a", "never", "exec"])
         if session:
             command.append("resume")
@@ -254,6 +312,12 @@ class KappaSolver(BaseSolver):
 
         options = dict(system_prompt="You are a Godot game development expert.", permission_mode="bypassPermissions",
                        cwd=os.getcwd(), env={k: environment[k] for k in ("PATH", "KAPPA_SCRATCH")})
+        if "cnative" in self.features:
+            # Keep Claude Code's own system prompt (tool policy, Read/Edit habits), as Codex keeps its own, and offer only
+            # the tools a coding task uses.
+            options.update(system_prompt={"type": "preset", "preset": "claude_code",
+                                          "append": "You are a Godot game development expert."},
+                           tools=["Bash", "Read", "Edit", "Write", "Glob", "Grep"], strict_mcp_config=True, mcp_servers={})
         if self.confined:
             options.update(
                 disallowed_tools=["WebFetch", "WebSearch"], setting_sources=[], skills=[],
@@ -290,7 +354,11 @@ class KappaSolver(BaseSolver):
                     total.output_tokens += usage.get("output_tokens", 0)
                     total.total_tokens = total.input_tokens + total.output_tokens
                 if getattr(message, "total_cost_usd", None):
-                    state["cost"] += message.total_cost_usd
+                    # A resumed session reports its cumulative cost; count only this stage's share.
+                    sid = state["session"] or session
+                    seen = self._claude_costs.get(sid, 0.0) if session else 0.0
+                    state["cost"] += max(0.0, message.total_cost_usd - seen)
+                    self._claude_costs[sid] = message.total_cost_usd
 
         status = "completed"
         try:
@@ -301,6 +369,19 @@ class KappaSolver(BaseSolver):
                 "model": state["model"], "session": state["session"]}
 
     # ------------------------------------------------------------------ workspace hygiene
+    @staticmethod
+    def _digest(workspace: Path) -> dict:
+        """Content hashes of the project's files, outside .godot."""
+        import hashlib
+        out = {}
+        for p in workspace.rglob("*"):
+            if p.is_file() and ".godot" not in p.parts:
+                try:
+                    out[str(p.relative_to(workspace))] = hashlib.sha1(p.read_bytes()).hexdigest()
+                except OSError:
+                    pass
+        return out
+
     @staticmethod
     def _snapshot(workspace: Path) -> set:
         return {str(p.relative_to(workspace)) for p in workspace.rglob("*") if p.is_file() and ".godot" not in p.parts}

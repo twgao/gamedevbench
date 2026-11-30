@@ -11,7 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = set("""Node Node2D Node3D SceneTree Input PackedScene ClassName NodePath UniqueName Godot GODOT_EXEC_PATH process_frame
 _init _ready _initialize _enter_tree _input _physics_process call_deferred get_first_node_in_group get_nodes_in_group
-current_scene get_tree ext_resource sub_resource project.godot gdcheck KAPPA_SCRATCH""".split())
+current_scene get_tree ext_resource sub_resource project.godot gdcheck KAPPA_SCRATCH
+Path TileSet VisualShader queue_free tile_size grow_horizontal grow_vertical anchors_preset MarginContainer material_override AnimationPlayer CanvasLayer canvas_item render_mode""".split())
 
 
 def tokens(text):

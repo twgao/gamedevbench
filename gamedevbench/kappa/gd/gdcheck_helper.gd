@@ -66,6 +66,8 @@ func _initialize() -> void:
 			result = _do_scene()
 		"doc":
 			result = _do_doc()
+		"anim":
+			result = _do_anim()
 		_:
 			result = {"error": "unknown mode " + _mode}
 	_write_result(result)
@@ -202,12 +204,24 @@ func _fmt(value: Variant, depth: int = 0) -> String:
 			pairs.append(_fmt(key, depth + 1) + ": " + _fmt(dict[key], depth + 1))
 			count += 1
 		return "{" + ", ".join(pairs) + "}"
+	if type == TYPE_TRANSFORM3D or type == TYPE_BASIS:
+		var basis: Basis = (value as Transform3D).basis if type == TYPE_TRANSFORM3D else value
+		var deg: Vector3 = basis.get_euler() * (180.0 / PI)
+		var extra: String = "  [x=%s y=%s z=%s, rotation_degrees=%s, scale=%s" % [
+				_v3(basis.x), _v3(basis.y), _v3(basis.z), _v3(deg), _v3(basis.get_scale())]
+		if type == TYPE_TRANSFORM3D:
+			extra += ", origin=%s" % _v3((value as Transform3D).origin)
+		return _lim(var_to_str(value), 400 if _detail > 0 else 160) + extra + "]"
 	if type >= TYPE_PACKED_BYTE_ARRAY:
 		var size: int = len(value)
 		var keep: int = 32 if _detail > 0 else 8
 		if size > keep:
 			return "%s(%d items)" % [type_string(type), size]
 	return _lim(var_to_str(value), 400 if _detail > 0 else 160)
+
+
+func _v3(v: Vector3) -> String:
+	return "(%s, %s, %s)" % [snappedf(v.x, 0.001), snappedf(v.y, 0.001), snappedf(v.z, 0.001)]
 
 
 func _class_label(res: Resource) -> String:
@@ -347,6 +361,20 @@ func _fmt_prop(value: Variant, info: Dictionary, depth: int) -> String:
 			if number & (1 << i) != 0:
 				bits.append(str(i + 1))
 		text += " (layers " + ",".join(bits) + ")" if not bits.is_empty() else " (no layers)"
+	elif hint == PROPERTY_HINT_FLAGS and hint_string != "":
+		var names: PackedStringArray = PackedStringArray()
+		var bit: int = 1
+		for part: String in hint_string.split(","):
+			var flag: int = bit
+			var flag_name: String = part
+			var colon: int = part.rfind(":")
+			if colon >= 0 and part.substr(colon + 1).is_valid_int():
+				flag = part.substr(colon + 1).to_int()
+				flag_name = part.substr(0, colon)
+			if flag != 0 and number & flag == flag:
+				names.append(flag_name.strip_edges())
+			bit = flag * 2
+		text += " (" + (" | ".join(names) if not names.is_empty() else "no flags") + ")"
 	return text
 
 
@@ -522,6 +550,12 @@ func _check_stored_prop(ctx: Dictionary, node: Node, rel: String, prop: String, 
 	var info: Dictionary = infos[prop]
 	var declared: int = info.get("type", TYPE_NIL)
 	var actual: int = typeof(value)
+	if actual in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_STRING_NAME] and declared == actual \
+			and node.get_script() == null:
+		var now: Variant = node.get(prop)
+		if typeof(now) == actual and now != value and not (actual == TYPE_FLOAT and is_equal_approx(now, value)):
+			_warn(ctx, rel, "prop", "property '%s' is stored as %s but reads %s after loading: another stored property or the class overrides it"
+					% [prop, _fmt(value), _fmt(now)], node)
 	if declared == TYPE_OBJECT:
 		if actual == TYPE_OBJECT and is_instance_valid(value):
 			var hint: int = info.get("hint", PROPERTY_HINT_NONE)
@@ -556,7 +590,9 @@ func _check_exports(ctx: Dictionary, node: Node, rel: String, script: Script, st
 			if value == null or not is_instance_valid(value):
 				var text: String = "exported var '%s' (%s) is null" % [prop, _type_label(info)]
 				if stored.has(prop) and typeof(stored[prop]) == TYPE_NODE_PATH:
-					text += "; the scene stores %s, which does not resolve to a node" % var_to_str(stored[prop])
+					text += ("; the scene stores %s. This is not caused by loading outside the tree: the variable is null in "
+							+ "the running game too. A Node-typed export set in a .tscn needs node_paths=PackedStringArray(\"%s\") "
+							+ "in that node's [node] header, and the path must resolve") % [var_to_str(stored[prop]), prop]
 				_warn(ctx, rel, "export", text, node)
 		elif type == TYPE_NODE_PATH:
 			var node_path: NodePath = value
@@ -1176,3 +1212,314 @@ func _do_doc() -> Dictionary:
 	children.sort()
 	return {"class": cls, "chain": chain, "sections": sections, "instantiable": ClassDB.can_instantiate(cls),
 			"children": children}
+
+
+# ---------------------------------------------------------------- anim (AnimationPlayer, AnimatedSprite2D, Sprite2D)
+
+const INTERP_NAMES: Array[String] = ["nearest", "linear", "cubic", "linear_angle", "cubic_angle"]
+const UPDATE_NAMES: Array[String] = ["continuous", "discrete", "capture"]
+const MAX_KEYS_SENT: int = 400
+
+
+func _tex_info(tex: Texture2D) -> Dictionary:
+	if tex == null:
+		return {"path": ""}
+	if tex is AtlasTexture:
+		var atlas_tex: AtlasTexture = tex
+		var r: Rect2 = atlas_tex.region
+		var atlas_path: String = ""
+		if atlas_tex.atlas != null:
+			atlas_path = atlas_tex.atlas.resource_path
+		return {"path": atlas_path, "region": [r.position.x, r.position.y, r.size.x, r.size.y]}
+	return {"path": tex.resource_path, "size": [tex.get_width(), tex.get_height()]}
+
+
+func _anim_candidates(node: Node, scene_root: Node, out: Array) -> void:
+	if out.size() >= 40:
+		return
+	if node is AnimationPlayer or node is AnimatedSprite2D or node is AnimatedSprite3D or node is Sprite2D or node is Sprite3D:
+		out.append([("." if node == scene_root else str(scene_root.get_path_to(node))), node.get_class()])
+	for child: Node in node.get_children():
+		_anim_candidates(child, scene_root, out)
+
+
+func _first_of(node: Node, classes: Array[String]) -> Node:
+	for cls: String in classes:
+		var found: Node = _first_class(node, cls)
+		if found != null:
+			return found
+	return null
+
+
+func _first_class(node: Node, cls: String) -> Node:
+	if node.is_class(cls):
+		return node
+	for child: Node in node.get_children():
+		var found: Node = _first_class(child, cls)
+		if found != null:
+			return found
+	return null
+
+
+func _do_anim() -> Dictionary:
+	var path: String = str(_req.get("scene", ""))
+	var want: String = str(_req.get("node", "")).strip_edges()
+	var res: Resource = null
+	_mark("BEGIN", "load")
+	if ResourceLoader.exists(path):
+		res = ResourceLoader.load(path)
+	_mark("END", "load")
+	if res == null or not (res is PackedScene) or not (res as PackedScene).can_instantiate():
+		return {"error": "load_failed"}
+	_mark("BEGIN", "instantiate")
+	var scene_root: Node = (res as PackedScene).instantiate()
+	_mark("END", "instantiate")
+	if scene_root == null:
+		return {"error": "load_failed"}
+	var candidates: Array = []
+	_anim_candidates(scene_root, scene_root, candidates)
+	var node: Node = null
+	if want == "":
+		node = _first_of(scene_root, ["AnimationPlayer", "AnimatedSprite2D", "AnimatedSprite3D"])
+	else:
+		if want.begins_with("./"):
+			want = want.substr(2)
+		if want == "." or want == str(scene_root.name):
+			node = scene_root
+		else:
+			if want.begins_with(str(scene_root.name) + "/"):
+				var inner: String = want.substr(str(scene_root.name).length() + 1)
+				if scene_root.get_node_or_null(NodePath(inner)) != null:
+					want = inner
+			node = scene_root.get_node_or_null(NodePath(want))
+	var out: Dictionary = {"root_name": str(scene_root.name), "candidates": candidates}
+	if node == null:
+		out["error"] = "no_node"
+		scene_root.free()
+		return out
+	out["path"] = "." if node == scene_root else str(scene_root.get_path_to(node))
+	out["class"] = node.get_class()
+	_mark("BEGIN", "inspect")
+	if node is AnimationPlayer:
+		out["player"] = _anim_player(node as AnimationPlayer)
+	elif node is AnimatedSprite2D or node is AnimatedSprite3D:
+		out["animsprite"] = _anim_sprite(node)
+	elif node is Sprite2D or node is Sprite3D:
+		out["sprite"] = _sprite_info(node)
+	else:
+		out["error"] = "unsupported"
+	_mark("END", "inspect")
+	scene_root.free()
+	return out
+
+
+func _sprite_info(node: Node) -> Dictionary:
+	var info: Dictionary = {"tex": _tex_info(node.get("texture")), "h": int(node.get("hframes")), "v": int(node.get("vframes")),
+			"frame": int(node.get("frame"))}
+	if bool(node.get("region_enabled")):
+		var r: Rect2 = node.get("region_rect")
+		info["region"] = [r.position.x, r.position.y, r.size.x, r.size.y]
+	return info
+
+
+func _anim_sprite(node: Node) -> Dictionary:
+	var out: Dictionary = {"autoplay": str(node.get("autoplay")), "animation": str(node.get("animation")),
+			"speed_scale": float(node.get("speed_scale")), "frame": int(node.get("frame")), "anims": []}
+	var frames: SpriteFrames = node.get("sprite_frames")
+	if frames == null:
+		out["no_frames"] = true
+		return out
+	out["frames_res"] = frames.resource_path
+	for anim: String in frames.get_animation_names():
+		var rec: Dictionary = {"name": anim, "fps": frames.get_animation_speed(anim), "loop": frames.get_animation_loop(anim),
+				"frames": []}
+		for i: int in frames.get_frame_count(anim):
+			var info: Dictionary = _tex_info(frames.get_frame_texture(anim, i))
+			info["d"] = frames.get_frame_duration(anim, i)
+			(rec["frames"] as Array).append(info)
+		(out["anims"] as Array).append(rec)
+	return out
+
+
+func _key_text(anim: Animation, track: int, key: int) -> String:
+	match anim.track_get_type(track):
+		Animation.TYPE_METHOD:
+			var args: PackedStringArray = PackedStringArray()
+			for arg: Variant in anim.method_track_get_params(track, key):
+				args.append(_lim(_fmt(arg), 40))
+			return "%s(%s)" % [str(anim.method_track_get_name(track, key)), ", ".join(args)]
+		Animation.TYPE_BEZIER:
+			return _num(anim.bezier_track_get_key_value(track, key))
+		Animation.TYPE_AUDIO:
+			var stream: Resource = anim.audio_track_get_key_stream(track, key)
+			if stream == null:
+				return "null"
+			return stream.resource_path if stream.resource_path != "" else stream.get_class()
+		Animation.TYPE_ANIMATION:
+			return "\"%s\"" % str(anim.animation_track_get_key_animation(track, key))
+	return _value_text(anim.track_get_key_value(track, key))
+
+
+func _value_text(value: Variant) -> String:
+	if typeof(value) == TYPE_FLOAT:
+		return _num(value)
+	if typeof(value) == TYPE_VECTOR2:
+		var v: Vector2 = value
+		return "(%s, %s)" % [_num(v.x), _num(v.y)]
+	return _lim(_fmt(value), 60)
+
+
+func _last_key(anim: Animation, track: int, time: float) -> int:
+	var found: int = -1
+	for k: int in anim.track_get_key_count(track):
+		if anim.track_get_key_time(track, k) <= time + 0.000001:
+			found = k
+	return found
+
+
+func _sample(anim: Animation, track: int, time: float) -> String:
+	var kind: int = anim.track_get_type(track)
+	var keys: int = anim.track_get_key_count(track)
+	if keys == 0:
+		return "(no keys)"
+	match kind:
+		Animation.TYPE_VALUE:
+			var first: Variant = anim.track_get_key_value(track, 0)
+			var smooth: bool = anim.value_track_get_update_mode(track) == Animation.UPDATE_CONTINUOUS \
+					and not (typeof(first) in [TYPE_BOOL, TYPE_STRING, TYPE_STRING_NAME, TYPE_OBJECT, TYPE_NIL, TYPE_NODE_PATH])
+			if smooth:
+				return _value_text(anim.value_track_interpolate(track, time))
+		Animation.TYPE_BEZIER:
+			return _num(anim.bezier_track_interpolate(track, time))
+		Animation.TYPE_POSITION_3D:
+			return _value_text(anim.position_track_interpolate(track, time))
+		Animation.TYPE_ROTATION_3D:
+			return _value_text(anim.rotation_track_interpolate(track, time))
+		Animation.TYPE_SCALE_3D:
+			return _value_text(anim.scale_track_interpolate(track, time))
+		Animation.TYPE_BLEND_SHAPE:
+			return _num(anim.blend_shape_track_interpolate(track, time))
+	var key: int = _last_key(anim, track, time)
+	if key < 0:
+		return "(not set yet)"
+	return _key_text(anim, track, key)
+
+
+func _anim_player(player: AnimationPlayer) -> Dictionary:
+	var only: String = str(_req.get("anim", ""))
+	var times: Array = _req.get("at", [])
+	var root_target: Node = player.get_node_or_null(player.root_node)
+	var out: Dictionary = {"autoplay": str(player.autoplay), "root_node": str(player.root_node), "anims": [],
+			"root_class": root_target.get_class() if root_target != null else "",
+			"root_name": str(root_target.name) if root_target != null else ""}
+	for anim_name: String in player.get_animation_list():
+		var anim: Animation = player.get_animation(anim_name)
+		if anim == null:
+			continue
+		var rec: Dictionary = {"name": str(anim_name), "length": anim.length, "loop": int(anim.loop_mode), "step": anim.step,
+				"tracks": anim.get_track_count()}
+		(out["anims"] as Array).append(rec)
+		if only != "" and str(anim_name) != only:
+			continue
+		var tracks: Array = []
+		for i: int in anim.get_track_count():
+			tracks.append(_track_info(anim, i, root_target))
+		rec["detail"] = tracks
+		if not times.is_empty():
+			var samples: Array = []
+			for t_value: Variant in times:
+				var t: float = float(t_value)
+				var local: float = t
+				var wrapped: String = ""
+				if anim.length > 0.0 and t > anim.length + 0.000001:
+					if anim.loop_mode == Animation.LOOP_LINEAR:
+						local = fposmod(t, anim.length)
+						wrapped = "loop"
+					elif anim.loop_mode == Animation.LOOP_PINGPONG:
+						local = pingpong(t, anim.length)
+						wrapped = "pingpong"
+					else:
+						local = anim.length
+						wrapped = "end"
+				var values: Array = []
+				var fired: PackedStringArray = PackedStringArray()
+				for i: int in anim.get_track_count():
+					if anim.track_get_type(i) == Animation.TYPE_METHOD:
+						for k: int in anim.track_get_key_count(i):
+							if anim.track_get_key_time(i, k) <= local + 0.000001:
+								fired.append(_key_text(anim, i, k))
+					else:
+						values.append([i, _sample(anim, i, local)])
+				samples.append({"t": t, "local": local, "wrapped": wrapped, "values": values, "fired": fired})
+			rec["at"] = samples
+	return out
+
+
+func _track_info(anim: Animation, i: int, root_target: Node) -> Dictionary:
+	var kind: int = anim.track_get_type(i)
+	var path: NodePath = anim.track_get_path(i)
+	var rec: Dictionary = {"i": i, "type": TRACK_TYPES[kind] if kind >= 0 and kind < TRACK_TYPES.size() else str(kind),
+			"path": str(path), "on": anim.track_is_enabled(i), "wrap": anim.track_get_interpolation_loop_wrap(i)}
+	var interp: int = anim.track_get_interpolation_type(i)
+	rec["interp"] = INTERP_NAMES[interp] if interp >= 0 and interp < INTERP_NAMES.size() else str(interp)
+	if kind == Animation.TYPE_VALUE:
+		var update: int = anim.value_track_get_update_mode(i)
+		rec["update"] = UPDATE_NAMES[update] if update >= 0 and update < UPDATE_NAMES.size() else str(update)
+	var target: Node = null
+	if root_target == null:
+		rec["why"] = "root_node does not resolve"
+	else:
+		var names: String = str(path.get_concatenated_names())
+		target = root_target if names == "" else root_target.get_node_or_null(NodePath(names))
+		if target == null:
+			rec["why"] = "no node \"%s\" under %s" % [names, str(root_target.name)]
+	var sub: String = str(path.get_concatenated_subnames())
+	if target != null:
+		rec["target"] = target.get_class()
+		if sub != "" and (kind == Animation.TYPE_VALUE or kind == Animation.TYPE_BEZIER):
+			var base: String = str(path.get_subname(0))
+			var infos: Dictionary = _prop_infos(target)
+			if infos.has(base):
+				var info: Dictionary = infos[base]
+				if path.get_subname_count() == 1:
+					rec["ptype"] = type_string(int(info["type"])) if int(info["type"]) != TYPE_NIL else "Variant"
+				else:
+					rec["ptype"] = type_string(typeof(target.get_indexed(NodePath(sub))))
+			elif base in target:
+				rec["ptype"] = type_string(typeof(target.get(base)))
+			else:
+				var script: Script = target.get_script()
+				if script == null or script.can_instantiate():
+					rec["why"] = "%s has no property \"%s\"" % [target.get_class(), base]
+		if (target is Sprite2D or target is Sprite3D) and (sub == "frame" or sub == "frame_coords"):
+			rec["sprite"] = {"h": int(target.get("hframes")), "v": int(target.get("vframes")), "tex": _tex_info(target.get("texture"))}
+	var keys: Array = []
+	var ints: Array = []
+	var missing: PackedStringArray = PackedStringArray()
+	var count: int = anim.track_get_key_count(i)
+	rec["n"] = count
+	for k: int in mini(count, MAX_KEYS_SENT):
+		var key: Array = [anim.track_get_key_time(i, k), _key_text(anim, i, k)]
+		var trans: float = anim.track_get_key_transition(i, k)
+		if kind != Animation.TYPE_METHOD and not is_equal_approx(trans, 1.0):
+			key.append(trans)
+		keys.append(key)
+		if kind == Animation.TYPE_VALUE:
+			var value: Variant = anim.track_get_key_value(i, k)
+			if k == 0:
+				rec["vtype"] = type_string(typeof(value))
+			if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
+				ints.append(int(value))
+			elif typeof(value) == TYPE_VECTOR2I or typeof(value) == TYPE_VECTOR2:
+				ints.append([int(value.x), int(value.y)])
+		elif kind == Animation.TYPE_METHOD and target != null:
+			var method: String = str(anim.method_track_get_name(i, k))
+			var script: Script = target.get_script()
+			if not target.has_method(method) and (script == null or script.can_instantiate()) and not missing.has(method):
+				missing.append(method)
+	rec["keys"] = keys
+	if rec.has("sprite"):
+		rec["ints"] = ints
+	if not missing.is_empty():
+		rec["missing"] = missing
+	return rec

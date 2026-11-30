@@ -485,6 +485,14 @@ def prepare(ctx, need_import=True):
     except OSError as exc:
         raise ToolFailure("cannot copy the project to scratch (%s): %s" % (ctx.mirror, exc))
     if need_import:
+        bad = invalid_glsl_imports(ctx.project)
+        if bad:
+            ctx.notes.append("note: %d .glsl shader import(s) in this project are invalid (valid=false), e.g. %s. Headless imports "
+                             "cannot compile .glsl, so scenes that use them will not load when the project is checked. Run "
+                             "`gdcheck glsl-import` once to rebuild them in place; do not copy or hand-edit *.import files or "
+                             ".godot contents." % (len(bad), bad[0]))
+        else:
+            seed_glsl_imports(ctx)
         signature = import_signature(ctx)
         missing = "textures, audio and class_name lookups may be missing below"
         if state.get("import") == signature and (ctx.mirror / ".godot").is_dir():
@@ -518,7 +526,85 @@ def prepare(ctx, need_import=True):
                 state["import"] = signature
                 state.pop("import_failed", None)
                 state.pop("broken_project", None)
+        if not bad:
+            seed_glsl_imports(ctx)
     state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def invalid_glsl_imports(project):
+    bad = []
+    for top, dirs, names in os.walk(project):
+        dirs[:] = [d for d in dirs if d not in SKIP_TOP_DIRS]
+        for name in names:
+            if name.endswith(".glsl.import"):
+                path = os.path.join(top, name)
+                try:
+                    if re.search(r"(?m)^valid\s*=\s*false", Path(path).read_text(encoding="utf-8", errors="replace")):
+                        bad.append("res://" + os.path.relpath(path, project).replace(os.sep, "/"))
+                except OSError:
+                    pass
+    return sorted(bad)
+
+
+def seed_glsl_imports(ctx):
+    """Copy the project's compiled .glsl imports into the private copy: a headless import cannot rebuild them."""
+    src = ctx.project / ".godot" / "imported"
+    if not src.is_dir() or not any(src.glob("*.glsl-*")):
+        return
+    for rel in ctx.files:  # a headless import in the copy marks them invalid again; restore the project's versions
+        if rel.endswith(".glsl.import"):
+            try:
+                shutil.copy2(ctx.project / rel, ctx.mirror / rel)
+            except OSError:
+                pass
+    dst = ctx.mirror / ".godot" / "imported"
+    for item in src.glob("*.glsl-*"):
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+            target = dst / item.name
+            if not target.exists() or target.stat().st_size != item.stat().st_size:
+                shutil.copy2(item, target)
+        except OSError:
+            pass
+
+
+def cmd_glsl_import(args):
+    """The one command that writes into the project: rebuild invalid .glsl imports in place with a rendering device."""
+    project = find_project(getattr(args, "project", None))
+    bad = invalid_glsl_imports(project)
+    if not bad:
+        print("GLSL-IMPORT: no invalid .glsl imports in %s; nothing to do" % project)
+        return EXIT_OK
+    for res in bad:
+        path = project / res[6:]
+        text = path.read_text(encoding="utf-8", errors="replace")
+        path.write_text(re.sub(r"(?m)^valid\s*=\s*false\s*\n", "", text), encoding="utf-8")
+    argv = [find_godot(), "--path", str(project), "--editor", "--import", "--audio-driver", "Dummy"]
+    if not has_display():
+        if not shutil.which("xvfb-run"):
+            raise ToolFailure("glsl-import needs a display (DISPLAY) or xvfb-run to give the engine a rendering device")
+        argv = ["xvfb-run", "-a"] + argv
+    try:
+        done = subprocess.run(argv, cwd=str(project), capture_output=True, text=True, timeout=float(getattr(args, "timeout", 180) or 180))
+        log = (done.stdout or "") + (done.stderr or "")
+    except subprocess.TimeoutExpired:
+        log = "timed out"
+    still = invalid_glsl_imports(project)
+    missing = []
+    for res in bad:
+        text = (project / res[6:]).read_text(encoding="utf-8", errors="replace")
+        for dest in re.findall(r'dest_files\s*=\s*\[([^\]]*)\]', text):
+            for f in re.findall(r'"res://([^"]+)"', dest):
+                if not (project / f).is_file():
+                    missing.append(f)
+    print("GLSL-IMPORT: rebuilt %d .glsl import(s) in place with a rendering device" % len(bad))
+    if still or missing:
+        print("PROBLEMS: still invalid: %s; missing outputs: %s" % (", ".join(still) or "none", ", ".join(missing[:6]) or "none"))
+        errors = [l for l in log.splitlines() if "ERROR" in l][:6]
+        print("\n".join("  " + l for l in errors))
+        return EXIT_PROBLEMS
+    print("all outputs present; leave these *.import files and .godot as they are now")
+    return EXIT_OK
 
 
 def uid_map(ctx):
@@ -745,6 +831,12 @@ def cmd_project(args):
             lines += ["- " + msg.show(count) for msg, count in dedupe(log.msgs)[:8]]
             emit(ctx, [(lines, None)], "--max-chars N")
             return EXIT_PROBLEMS
+        mismatches = case_mismatches(ctx)
+        if mismatches:
+            lines = ["PROJECT at %s: the engine produced no project report (%s)" % (ctx.project, helper_failure(result, log, "project")),
+                     "PROBLEMS (%d)" % len(mismatches)] + ["- " + m for m in mismatches]
+            emit(ctx, [(lines, None)], "--max-chars N")
+            return EXIT_PROBLEMS
         raise ToolFailure(helper_failure(result, log, "project"))
     sections = data.get("sections", {})
 
@@ -848,10 +940,98 @@ def cmd_project(args):
     if small:
         listing.append("resources and shaders: " + ", ".join(capped(small, 20)))
     tail = []
+    problems += case_mismatches(ctx)
     if problems:
         tail = ["PROBLEMS (%d)" % len(problems)] + ["- " + p for p in problems]
     emit(ctx, [(head, None), (body, 1), (listing, 2), (tail, None)], "--max-chars N")
     return EXIT_PROBLEMS if problems else EXIT_OK
+
+
+_NODE_HEADER_KEYS = {"name", "type", "parent", "instance", "instance_placeholder", "owner", "index", "groups",
+                     "node_paths", "unique_id", "parent_id_path", "owner_uid_path", "library"}
+_PRESETS = {0: (0, 0, 0, 0), 1: (1, 0, 1, 0), 2: (0, 1, 0, 1), 3: (1, 1, 1, 1), 4: (0, .5, 0, .5), 5: (.5, 0, .5, 0),
+            6: (1, .5, 1, .5), 7: (.5, 1, .5, 1), 8: (.5, .5, .5, .5), 9: (0, 0, 0, 1), 10: (0, 0, 1, 0),
+            11: (1, 0, 1, 1), 12: (0, 1, 1, 1), 13: (0, .5, 1, .5), 14: (.5, 0, .5, 1), 15: (0, 0, 1, 1)}
+_PRESET_NAMES = {0: "Top Left", 1: "Top Right", 2: "Bottom Left", 3: "Bottom Right", 4: "Center Left", 5: "Center Top",
+                 6: "Center Right", 7: "Center Bottom", 8: "Center", 9: "Left Wide", 10: "Top Wide", 11: "Right Wide",
+                 12: "Bottom Wide", 13: "VCenter Wide", 14: "HCenter Wide", 15: "Full Rect"}
+
+
+def _grow_for(a, b):
+    if a == 0 and b == 0:
+        return 1
+    if a == 1 and b == 1:
+        return 0
+    return 2
+
+
+def tscn_lint(ctx, scene_res):
+    """Text-level problems the engine ignores silently: unknown [node] header keys; Control preset fields that disagree."""
+    out = []
+    try:
+        text = (ctx.project / scene_res[6:]).read_text(encoding="utf-8", errors="replace")
+    except (OSError, TypeError):
+        return out
+    for sec in re.split(r"(?m)^(?=\[)", text):
+        head = re.match(r"\[node ([^\]]*)\]", sec)
+        if not head:
+            continue
+        attrs = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', head.group(1)))
+        name = attrs.get("name", "?").strip('"')
+        parent = attrs.get("parent", "").strip('"')
+        path = name if parent in ("", ".") else parent + "/" + name
+        if not parent and "parent" not in attrs:
+            path = ""
+        for key in attrs:
+            if key not in _NODE_HEADER_KEYS:
+                out.append((path, "the [node] header has '%s=%s', which the engine ignores; set properties on their own line "
+                                  "below the header" % (key, attrs[key])))
+        props = dict(re.findall(r"(?m)^(\w+) = (.+)$", sec))
+        if "anchors_preset" in props:
+            try:
+                preset = int(props["anchors_preset"])
+            except ValueError:
+                continue
+            want = _PRESETS.get(preset)
+            if not want:
+                continue
+            got = tuple(float(props.get(k, "0")) for k in ("anchor_left", "anchor_top", "anchor_right", "anchor_bottom"))
+            label = "%d (%s)" % (preset, _PRESET_NAMES[preset])
+            if any(abs(g - w) > 1e-6 for g, w in zip(got, want)):
+                out.append((path, "anchors_preset = %s but the stored anchors (left, top, right, bottom) are %s, not %s"
+                            % (label, tuple(round(g, 3) for g in got), want)))
+            for prop, a, b in (("grow_horizontal", want[0], want[2]), ("grow_vertical", want[1], want[3])):
+                if prop not in props:
+                    continue  # only an explicitly stored value that disagrees is flagged
+                stored = int(props[prop])
+                expect = _grow_for(a, b)
+                if stored != expect:
+                    out.append((path, "anchors_preset = %s implies %s = %d (%s), but it is %d" % (
+                        label, prop, expect, ("Begin", "End", "Both")[expect], stored)))
+    return out
+
+
+def case_mismatches(ctx):
+    """res:// references that match a file only with different capitalisation (they fail on Linux)."""
+    lower = {}
+    for rel in ctx.files:
+        lower.setdefault(rel.lower(), []).append(rel)
+    found = {}
+    for rel in ctx.files:
+        if not rel.endswith((".tscn", ".tres", ".godot", ".gd", ".cfg")):
+            continue
+        try:
+            text = (ctx.project / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for ref in re.findall(r'res://([^"\s)]+)', text):
+            if ref in ctx.files or ref.endswith("/"):
+                continue
+            match = lower.get(ref.lower())
+            if match and (ref, match[0]) not in found:
+                found[(ref, match[0])] = rel
+    return ["res://%s (referenced by %s) exists only as res://%s: Linux paths are case-sensitive; rename the file to "
+            "the referenced spelling" % (ref, by, actual) for (ref, actual), by in sorted(found.items())]
 
 
 # --------------------------------------------------------------------------- scene
@@ -951,6 +1131,7 @@ def cmd_scene(args):
             flat.append((order, path, text))
         else:
             flat.append(entry)
+    flat += [(8, path, text) for path, text in tscn_lint(ctx, scene)]
 
     # Which part of the tree to print.
     start, base_depth = 0, 0
@@ -1077,7 +1258,10 @@ def cmd_scene(args):
     if elsewhere:
         tail.append("(%d more warnings elsewhere in this scene; run without --path to see them)" % elsewhere)
     engine, engine_errors = engine_sections(log, "ENGINE OUTPUT WHILE LOADING:", skip=covered, limit=10)
-    emit(ctx, [(head, None), (tree, 1), (tail, 3), (engine, 2)], "--path NodePath or --depth N")
+    summary = "SUMMARY: %d warning(s), %s engine errors while loading (warnings are listed before the tree)" % (
+        len(local), "some" if engine_errors else "no")
+    head.insert(1, summary)
+    emit(ctx, [(head, None), (tail, 3), (tree, 1), (engine, 2), ([summary], None)], "--path NodePath or --depth N")
     return EXIT_PROBLEMS if (flat or engine_errors) else EXIT_OK
 
 
@@ -1598,6 +1782,1130 @@ def cmd_shot(args):
     return EXIT_PROBLEMS if (problems or engine_errors) else EXIT_OK
 
 
+# --------------------------------------------------------------------------- trace (pixels of an image)
+
+_NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+
+
+def _tscn_node(scene_file, node_path):
+    """Stored properties of one node in a text scene, plus the scene's ext_resources."""
+    text = scene_file.read_text(encoding="utf-8", errors="replace")
+    ext = {m.group(2): m.group(1) for m in re.finditer(r'\[ext_resource[^\]]*?path="([^"]+)"[^\]]*?id="([^"]+)"', text)}
+    ext.update({m.group(1): m.group(2) for m in re.finditer(r'\[ext_resource[^\]]*?id="([^"]+)"[^\]]*?path="([^"]+)"', text)})
+    sections = re.split(r"(?m)^(?=\[)", text)
+    want = node_path.strip("/")
+    for sec in sections:
+        head = re.match(r'\[node name="([^"]+)"([^\]]*)\]', sec)
+        if not head:
+            continue
+        parent = re.search(r'parent="([^"]*)"', head.group(2))
+        if parent is None:
+            path = "."
+        elif parent.group(1) == ".":
+            path = head.group(1)
+        else:
+            path = parent.group(1) + "/" + head.group(1)
+        if path == want or (want in ("", ".") and parent is None):
+            props = {}
+            for line in sec.splitlines()[1:]:
+                m = re.match(r"(\w+)\s*=\s*(.+)$", line.strip())
+                if m:
+                    props[m.group(1)] = m.group(2)
+            return props, ext
+    raise ToolFailure("node %r not found in %s (use a path relative to the scene root, e.g. Level/Sprite2D)" % (node_path, scene_file))
+
+
+def _vec(text, default):
+    if not text:
+        return default
+    inner = text[text.find("(") + 1:] if "(" in text else text
+    nums = [float(v) for v in re.findall(_NUM, inner)]
+    return (nums[0], nums[1]) if len(nums) >= 2 else default
+
+
+def _otsu(values):
+    hist = [0] * 256
+    for v in values:
+        hist[min(255, int(v))] += 1
+    total = len(values) or 1
+    sum_all = sum(i * h for i, h in enumerate(hist))
+    best, threshold, w_b, sum_b = -1.0, 0, 0, 0.0
+    for t in range(256):
+        w_b += hist[t]
+        if w_b == 0 or w_b == total:
+            continue
+        sum_b += t * hist[t]
+        m_b, m_f = sum_b / w_b, (sum_all - sum_b) / (total - w_b)
+        between = w_b * (total - w_b) * (m_b - m_f) ** 2
+        if between > best:
+            best, threshold = between, t
+    return threshold + 0.5
+
+
+def _component(mask, w, h, seed, eight=False):
+    sx, sy = seed
+    if not mask[sy * w + sx]:
+        found = None
+        for r in range(1, 8):
+            for yy in range(max(0, sy - r), min(h, sy + r + 1)):
+                for xx in range(max(0, sx - r), min(w, sx + r + 1)):
+                    if mask[yy * w + xx] and found is None:
+                        found = (xx, yy)
+            if found:
+                break
+        if not found:
+            return None
+        sx, sy = found
+    out = bytearray(w * h)
+    stack = [(sx, sy)]
+    out[sy * w + sx] = 1
+    steps = [(1, 0), (-1, 0), (0, 1), (0, -1)] + ([(1, 1), (1, -1), (-1, 1), (-1, -1)] if eight else [])
+    while stack:
+        x, y = stack.pop()
+        for dx, dy in steps:
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and mask[ny * w + nx] and not out[ny * w + nx]:
+                out[ny * w + nx] = 1
+                stack.append((nx, ny))
+    # fill holes: background reachable from the border stays background
+    outside = bytearray(w * h)
+    stack = [(x, y) for x in range(w) for y in (0, h - 1)] + [(x, y) for y in range(h) for x in (0, w - 1)]
+    stack = [(x, y) for x, y in stack if not out[y * w + x]]
+    for x, y in stack:
+        outside[y * w + x] = 1
+    while stack:
+        x, y = stack.pop()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and not out[ny * w + nx] and not outside[ny * w + nx]:
+                outside[ny * w + nx] = 1
+                stack.append((nx, ny))
+    for i in range(w * h):
+        if not outside[i]:
+            out[i] = 1
+    return out
+
+
+def _bbox(mask, w, h):
+    xs = [i % w for i in range(w * h) if mask[i]]
+    ys = [i // w for i in range(w * h) if mask[i]]
+    return min(xs), min(ys), max(xs) + 1, max(ys) + 1, len(xs)
+
+
+def _outline(mask, w, h):
+    """Outer boundary on pixel corners, clockwise on screen; joins diagonal touches."""
+    nxt = {}
+    def add(a, b):
+        nxt.setdefault(a, []).append(b)
+    for y in range(h):
+        for x in range(w):
+            if not mask[y * w + x]:
+                continue
+            if y == 0 or not mask[(y - 1) * w + x]:
+                add((x, y), (x + 1, y))
+            if x == w - 1 or not mask[y * w + x + 1]:
+                add((x + 1, y), (x + 1, y + 1))
+            if y == h - 1 or not mask[(y + 1) * w + x]:
+                add((x + 1, y + 1), (x, y + 1))
+            if x == 0 or not mask[y * w + x - 1]:
+                add((x, y + 1), (x, y))
+    start = min(nxt)
+    loop, prev, cur = [start], start, nxt[start][0]
+    for _ in range(4 * w * h + 8):
+        if cur == start:
+            break
+        loop.append(cur)
+        options = nxt[cur]
+        if len(options) > 1:
+            d = (cur[0] - prev[0], cur[1] - prev[1])
+            left = (d[1], -d[0])
+            pick = next((o for o in options if (o[0] - cur[0], o[1] - cur[1]) == left), options[0])
+        else:
+            pick = options[0]
+        prev, cur = cur, pick
+    # drop collinear corners
+    out = []
+    n = len(loop)
+    for i, p in enumerate(loop):
+        a, c = loop[i - 1], loop[(i + 1) % n]
+        if (p[0] - a[0]) * (c[1] - p[1]) - (p[1] - a[1]) * (c[0] - p[0]) != 0:
+            out.append(p)
+    return out
+
+
+def _rdp(points, eps):
+    if len(points) < 3:
+        return list(points)
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        i, j = stack.pop()
+        ax, ay = points[i]
+        bx, by = points[j]
+        dx, dy = bx - ax, by - ay
+        length = (dx * dx + dy * dy) ** 0.5 or 1e-9
+        best, idx = 0.0, -1
+        for k in range(i + 1, j):
+            d = abs(dy * (points[k][0] - ax) - dx * (points[k][1] - ay)) / length
+            if d > best:
+                best, idx = d, k
+        if idx >= 0 and best > eps:
+            keep[idx] = True
+            stack += [(i, idx), (idx, j)]
+    return [p for p, k in zip(points, keep) if k]
+
+
+def _simplify_closed(loop, eps):
+    far = max(range(len(loop)), key=lambda k: (loop[k][0] - loop[0][0]) ** 2 + (loop[k][1] - loop[0][1]) ** 2)
+    a = _rdp(loop[: far + 1], eps)
+    b = _rdp(loop[far:] + [loop[0]], eps)
+    return a[:-1] + b[:-1]
+
+
+def cmd_trace(args):
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        raise ToolFailure("trace needs the Pillow module (python3 -c 'import PIL'); it is not installed here")
+    project = find_project(getattr(args, "project", None))
+
+    def resolve(p):
+        return project / p[6:] if p.startswith("res://") else Path(p).expanduser().resolve()
+
+    node = None
+    if args.node:
+        if ":" not in args.node.replace("res://", "", 1):
+            raise ToolFailure("--node takes res://scene.tscn:Path/To/Sprite2D")
+        scene_part, node_path = args.node.rsplit(":", 1)
+        props, ext = _tscn_node(resolve(scene_part), node_path)
+        node = (node_path, props)
+    image_arg = args.image
+    if not image_arg:
+        if not node:
+            raise ToolFailure("give an image path or --node with a Sprite2D whose texture is stored in the scene")
+        ref = re.search(r'ExtResource\(\s*"([^"]+)"\s*\)', node[1].get("texture", ""))
+        if not ref or ref.group(1) not in ext:
+            raise ToolFailure("the node has no texture stored as an ext_resource; pass the image path")
+        image_arg = ext[ref.group(1)]
+    image_path = resolve(image_arg)
+    if not image_path.is_file():
+        raise ToolFailure("image not found: %s" % image_path)
+    img = Image.open(image_path).convert("RGBA")
+    W, H = img.size
+    try:
+        sx, sy = [int(round(float(v))) for v in args.at.split(",")]
+    except ValueError:
+        raise ToolFailure("--at takes X,Y in image pixels, e.g. --at 480,212")
+    if not (0 <= sx < W and 0 <= sy < H):
+        raise ToolFailure("--at %d,%d is outside the %dx%d image" % (sx, sy, W, H))
+    px = img.load()
+    has_alpha = any(px[x, y][3] < 250 for x in range(0, W, max(1, W // 64)) for y in range(0, H, max(1, H // 64)))
+
+    def analyse(radius):
+        x0, y0 = max(0, sx - radius), max(0, sy - radius)
+        x1, y1 = min(W, sx + radius + 1), min(H, sy + radius + 1)
+        w, h = x1 - x0, y1 - y0
+        pix = [px[x, y] for y in range(y0, y1) for x in range(x0, x1)]
+        if has_alpha:
+            bg = (0, 0, 0)
+            dist = [p[3] * 0.999 for p in pix]
+        else:
+            border = [pix[i] for i in range(w * h) if i % w in (0, w - 1) or i // w in (0, h - 1)]
+            bg = tuple(sorted(c[k] for c in border)[len(border) // 2] for k in range(3))
+            dist = [min(255.0, ((p[0] - bg[0]) ** 2 + (p[1] - bg[1]) ** 2 + (p[2] - bg[2]) ** 2) ** 0.5) for p in pix]
+        core = _component([d > _otsu(dist) for d in dist], w, h, (sx - x0, sy - y0))
+        if core is None:
+            return None
+        if not has_alpha:  # re-estimate the background from a ring just outside the object
+            bx0, by0, bx1, by1, _ = _bbox(core, w, h)
+            ring = [pix[y * w + x] for y in range(max(0, by0 - 8), min(h, by1 + 8)) for x in range(max(0, bx0 - 8), min(w, bx1 + 8))
+                    if (x < bx0 - 3 or x >= bx1 + 3 or y < by0 - 3 or y >= by1 + 3)]
+            if len(ring) > 20:
+                bg = tuple(sorted(c[k] for c in ring)[len(ring) // 2] for k in range(3))
+                dist = [min(255.0, ((p[0] - bg[0]) ** 2 + (p[1] - bg[1]) ** 2 + (p[2] - bg[2]) ** 2) ** 0.5) for p in pix]
+                core = _component([d > _otsu(dist) for d in dist], w, h, (sx - x0, sy - y0)) or core
+        # a two-tone object can be split by the first threshold: grow the core at half its median contrast
+        core_d = sorted(dist[i] for i in range(w * h) if core[i])
+        half = 0.5 * core_d[len(core_d) // 2]
+        core = _component([d > half for d in dist], w, h, (sx - x0, sy - y0)) or core
+        core_d = sorted(dist[i] for i in range(w * h) if core[i])
+        cut = args.edge * core_d[len(core_d) // 2]
+        near = bytearray(core)
+        for _ in range(3):
+            grown = bytearray(near)
+            for i in range(w * h):
+                if near[i]:
+                    x, y = i % w, i // w
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        nx, ny = x + dx, y + dy
+                        if 0 <= nx < w and 0 <= ny < h:
+                            grown[ny * w + nx] = 1
+            near = grown
+        sil = _component([near[i] and (dist[i] > cut or core[i]) for i in range(w * h)], w, h, (sx - x0, sy - y0), eight=True)
+        return dict(x0=x0, y0=y0, w=w, h=h, pix=pix, bg=bg, core=core, sil=sil)
+
+    radius, res = 28, None
+    while True:
+        res = analyse(radius)
+        if res is None:
+            raise ToolFailure("nothing stands out from the background at %d,%d; put --at on the object itself" % (sx, sy))
+        bx0, by0, bx1, by1, _ = _bbox(res["sil"], res["w"], res["h"])
+        touches = bx0 < 6 or by0 < 6 or bx1 > res["w"] - 6 or by1 > res["h"] - 6
+        clipped = res["x0"] == 0 and res["y0"] == 0 and res["x0"] + res["w"] == W and res["y0"] + res["h"] == H
+        if not touches or radius >= args.max_size // 2 or clipped:
+            break
+        radius = int(radius * 1.6)
+    w, h, x0, y0 = res["w"], res["h"], res["x0"], res["y0"]
+    core, sil = res["core"], res["sil"]
+    cx0, cy0, cx1, cy1, cn = _bbox(core, w, h)
+    bx0, by0, bx1, by1, bn = _bbox(sil, w, h)
+    mean = [sum(res["pix"][i][k] for i in range(w * h) if core[i]) / (255.0 * cn) for k in range(3)]
+    cxs = sum((i % w) + 0.5 for i in range(w * h) if sil[i]) / bn + x0
+    cys = sum((i // w) + 0.5 for i in range(w * h) if sil[i]) / bn + y0
+    loop = [(x + x0, y + y0) for x, y in _outline(sil, w, h)]
+    poly = _simplify_closed(loop, args.max_error)
+    ext_pts = {"lowest": max(loop, key=lambda p: (p[1], -abs(p[0] - cxs))), "highest": min(loop, key=lambda p: (p[1], abs(p[0] - cxs))),
+               "leftmost": min(loop, key=lambda p: (p[0], abs(p[1] - cys))), "rightmost": max(loop, key=lambda p: (p[0], -abs(p[1] - cys)))}
+    edge_word = "alpha" if has_alpha else "colour distance from background rgb%s" % (tuple(int(c) for c in res["bg"]),)
+    fmt = lambda v: ("%.2f" % v).rstrip("0").rstrip(".") if abs(v - round(v)) > 1e-9 else str(int(round(v)))
+    vec = lambda p: "(%s, %s)" % (fmt(p[0]), fmt(p[1]))
+    lines = ["TRACE %s at (%d,%d), image %dx%d, edge from %s" % (image_arg, sx, sy, W, H, edge_word),
+             "object mean colour Color(%.2f, %.2f, %.2f)  (the object's own hue, for tints and highlights)" % tuple(mean),
+             "solid core:  bbox x[%d,%d) y[%d,%d)  %dx%d px" % (cx0 + x0, cx1 + x0, cy0 + y0, cy1 + y0, cx1 - cx0, cy1 - cy0),
+             "silhouette:  bbox x[%d,%d) y[%d,%d)  %dx%d px, %d px, centroid %s   (includes outline, rim and soft edge)"
+             % (bx0 + x0, bx1 + x0, by0 + y0, by1 + y0, bx1 - bx0, by1 - by0, bn, vec((cxs, cys))),
+             "extreme points (pixel corners): " + ", ".join("%s %s" % (k, vec(v)) for k, v in ext_pts.items()),
+             "polygon, image px, %d verts: PackedVector2Array(%s)" % (len(poly), ", ".join("%s, %s" % (fmt(x), fmt(y)) for x, y in poly))]
+    if node:
+        path, props = node
+        pos, off, scl = _vec(props.get("position"), (0.0, 0.0)), _vec(props.get("offset"), (0.0, 0.0)), _vec(props.get("scale"), (1.0, 1.0))
+        centered = props.get("centered", "true").strip() != "false"
+        rot = float(re.findall(_NUM, props.get("rotation", "0"))[0])
+        hf, vf = int(props.get("hframes", "1")), int(props.get("vframes", "1"))
+        fw, fh = W / hf, H / vf
+        warn = []
+        if props.get("region_enabled", "false").strip() == "true":
+            warn.append("region_enabled is on: coordinates assume the full texture; subtract region_rect.position yourself")
+        if hf > 1 or vf > 1:
+            warn.append("hframes/vframes set: coordinates assume frame 0 at the texture's top-left")
+        import math
+        c, s = math.cos(rot), math.sin(rot)
+
+        def to_parent(p):
+            x, y = p
+            if props.get("flip_h", "false").strip() == "true":
+                x = fw - x
+            if props.get("flip_v", "false").strip() == "true":
+                y = fh - y
+            lx = (x - (fw / 2 if centered else 0) + off[0]) * scl[0]
+            ly = (y - (fh / 2 if centered else 0) + off[1]) * scl[1]
+            return pos[0] + c * lx - s * ly, pos[1] + s * lx + c * ly
+
+        centre = to_parent((cxs, cys))
+        rel = [to_parent(p) for p in poly]
+        b0, b1 = to_parent((bx0 + x0, by0 + y0)), to_parent((bx1 + x0, by1 + y0))
+        lines += ["in the parent space of %s (position %s, offset %s, scale %s, centered=%s%s):"
+                  % (path, vec(pos), vec(off), vec(scl), str(centered).lower(), ", rotation %s" % fmt(rot) if rot else ""),
+                  "  centroid       = Vector2%s" % vec(centre),
+                  "  silhouette box = Rect2(%s, %s, %s, %s)   centre %s, half size %s"
+                  % (fmt(min(b0[0], b1[0])), fmt(min(b0[1], b1[1])), fmt(abs(b1[0] - b0[0])), fmt(abs(b1[1] - b0[1])),
+                     vec(((b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2)), vec((abs(b1[0] - b0[0]) / 2, abs(b1[1] - b0[1]) / 2))),
+                  "  extreme points: " + ", ".join("%s %s" % (k, vec(to_parent(v))) for k, v in ext_pts.items()),
+                  "  as a Polygon2D sibling of the sprite: position = Vector2%s" % vec(centre),
+                  "                                        polygon  = PackedVector2Array(%s)"
+                  % ", ".join("%s, %s" % (fmt(x - centre[0]), fmt(y - centre[1])) for x, y in rel)]
+        lines += ["  note: " + m for m in warn]
+    # overlay: crop around the object, magnified, core edge in red, traced polygon in cyan
+    pad = 6
+    ox0, oy0 = max(0, bx0 + x0 - pad), max(0, by0 + y0 - pad)
+    ox1, oy1 = min(W, bx1 + x0 + pad), min(H, by1 + y0 + pad)
+    zoom = max(1, min(12, 720 // max(1, ox1 - ox0, oy1 - oy0)))
+    crop = img.crop((ox0, oy0, ox1, oy1)).convert("RGB").resize(((ox1 - ox0) * zoom, (oy1 - oy0) * zoom), Image.NEAREST)
+    draw = ImageDraw.Draw(crop)
+    core_loop = [((x + x0 - ox0) * zoom, (y + y0 - oy0) * zoom) for x, y in _outline(core, w, h)]
+    draw.line(core_loop + core_loop[:1], fill=(255, 40, 40), width=1)
+    pts = [((x - ox0) * zoom, (y - oy0) * zoom) for x, y in poly]
+    draw.line(pts + pts[:1], fill=(0, 255, 255), width=2)
+    scratch = Path(os.environ.get("KAPPA_SCRATCH", "/tmp/kappa"))
+    scratch.mkdir(parents=True, exist_ok=True)
+    over = scratch / ("trace-%d-%d-%s.png" % (sx, sy, time.strftime("%H%M%S")))
+    crop.save(over)
+    lines.append("overlay: %s  (%dx magnified; red = solid core edge, cyan = traced polygon)" % (over, zoom))
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- sheet and anim (sprite sheets, animations)
+
+ALPHA_MIN = 8          # alpha above this counts as an opaque pixel
+BG_DISTANCE = 24       # images without alpha: a channel this far from the background colour is opaque
+
+
+class _Lite:
+    """Enough of Ctx for emit() when no engine is needed."""
+
+    def __init__(self, args):
+        self.args, self.notes, self.broken_project = args, [], ""
+
+
+def _n(value):
+    """A number as short as it can be written: 0.1, 2, 0.125."""
+    value = float(value)
+    if abs(value - round(value)) < 1e-6:
+        return str(int(round(value)))
+    return ("%.3f" % value).rstrip("0").rstrip(".")
+
+
+def _pillow(what):
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        raise ToolFailure("%s needs the Pillow module (python3 -c 'import PIL'); it is not installed here" % what)
+
+
+def _ranges(nums):
+    """[1,2,3,5] -> '1-3,5'."""
+    out, start, prev = [], None, None
+    for n in nums:
+        if start is None:
+            start = prev = n
+        elif n == prev + 1:
+            prev = n
+        else:
+            out.append(str(start) if start == prev else "%d-%d" % (start, prev))
+            start = prev = n
+    if start is not None:
+        out.append(str(start) if start == prev else "%d-%d" % (start, prev))
+    return ",".join(out)
+
+
+def _scratch():
+    path = Path(os.environ.get("KAPPA_SCRATCH") or "/tmp/kappa")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+class SheetImage:
+    """An image with an opacity mask. Without real alpha, the dominant border colour is the background."""
+
+    def __init__(self, path):
+        from PIL import Image, ImageChops
+        try:
+            img = Image.open(path)
+            img.load()
+        except (OSError, ValueError) as exc:
+            raise ToolFailure("cannot read image %s: %s" % (path, exc))
+        self.path = path
+        self.rgba = img.convert("RGBA")
+        self.W, self.H = self.rgba.size
+        alpha = self.rgba.getchannel("A")
+        self.bg = None
+        if alpha.getextrema()[0] < 250:
+            self.mask = alpha.point(lambda v: 255 if v > ALPHA_MIN else 0)
+        else:
+            rgb = self.rgba.convert("RGB")
+            W, H = self.W, self.H
+            px = rgb.load()
+            border = [px[x, y] for x in range(0, W, max(1, W // 400)) for y in (0, H - 1)]
+            border += [px[x, y] for y in range(0, H, max(1, H // 400)) for x in (0, W - 1)]
+            counts = {}
+            for c in border:
+                counts[c] = counts.get(c, 0) + 1
+            self.bg = max(counts, key=counts.get)
+            diff = ImageChops.difference(rgb, Image.new("RGB", rgb.size, self.bg))
+            r, g, b = diff.split()
+            self.mask = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v > BG_DISTANCE else 0)
+        self._cache = {}
+
+    def describe_bg(self):
+        return "alpha" if self.bg is None else "no alpha; background = border colour rgb(%d,%d,%d)" % self.bg
+
+    def opaque(self, box):
+        """(opaque pixel count, bbox within the box or None) for a box (x0, y0, x1, y1), clipped to the image."""
+        x0, y0, x1, y1 = [int(round(v)) for v in box]
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(self.W, x1), min(self.H, y1)
+        if x1 <= x0 or y1 <= y0:
+            return 0, None
+        key = (x0, y0, x1, y1)
+        if key not in self._cache:
+            sub = self.mask.crop(key)
+            self._cache[key] = (sub.histogram()[255], sub.getbbox())
+        return self._cache[key]
+
+    def signature(self, box):
+        """(hash, mirrored hash) of the opaque content of a box, cropped to its own bounding box."""
+        from PIL import Image, ImageOps
+        count, bbox = self.opaque(box)
+        if not count:
+            return None, None
+        x0, y0 = int(box[0]), int(box[1])
+        crop = (x0 + bbox[0], y0 + bbox[1], x0 + bbox[2], y0 + bbox[3])
+        sub = Image.composite(self.rgba.crop(crop), Image.new("RGBA", (crop[2] - crop[0], crop[3] - crop[1])), self.mask.crop(crop))
+        size = ("%dx%d" % sub.size).encode()
+        return (hashlib.sha1(size + sub.tobytes()).hexdigest(),
+                hashlib.sha1(size + ImageOps.mirror(sub).tobytes()).hexdigest())
+
+    def clear_lines(self, axis):
+        if axis == 0:
+            return [self.mask.crop((x, 0, x + 1, self.H)).getbbox() is None for x in range(self.W)]
+        return [self.mask.crop((0, y, self.W, y + 1)).getbbox() is None for y in range(self.H)]
+
+
+def _clean_sizes(clear, total):
+    """Cell sizes along one axis whose cell borders all fall on empty pixel lines, smallest first."""
+    out = []
+    for size in range(8, total // 2 + 1):
+        n, left = divmod(total, size)
+        if n > 64 or left > 1:
+            continue
+        if all(clear[k * size - 1] or clear[k * size] for k in range(1, n)):
+            out.append(size)
+    return out
+
+
+def _spacing_size(clear, total):
+    """Cell size from the spacing of sprite runs along one axis, allowing empty padding at the end; None if unclear."""
+    runs, start = [], None
+    for i, empty in enumerate(clear + [True]):
+        if not empty and start is None:
+            start = i
+        elif empty and start is not None:
+            runs.append((start, i))
+            start = None
+    if len(runs) < 3:
+        return None
+    centers = [(a + b) / 2.0 for a, b in runs]
+    gaps = sorted(centers[i + 1] - centers[i] for i in range(len(centers) - 1))
+    spacing = gaps[len(gaps) // 2]
+    best = None
+    for size in range(max(8, int(spacing) - 3), int(spacing) + 4):
+        exact = total % size == 0
+        if exact:
+            n = total // size  # a full grid, trailing empty cells included
+        else:
+            n = 0  # cells end before the edge: count cells up to the last content, the rest must be empty padding
+            while (n + 1) * size <= total and any(not clear[k] for k in range(n * size, min(total, (n + 1) * size))):
+                n += 1
+            if any(not clear[k] for k in range(n * size, total)):
+                continue
+        if n < 2:
+            continue
+        if all(clear[k * size - 1] or clear[k * size] for k in range(1, n)) and all(
+                a // size == (b - 1) // size for a, b in runs):
+            score = (0 if exact else 1, abs(size - spacing))
+            if best is None or score < best[0]:
+                best = (score, size, n)
+    return (best[1], best[2]) if best else None
+
+
+def guess_grids(sheet):
+    """(how, up to 3 (cols, rows, cell_w, cell_h) guesses, best first)."""
+    cx, cy = sheet.clear_lines(0), sheet.clear_lines(1)
+    sx, sy = _spacing_size(cx, sheet.W), _spacing_size(cy, sheet.H)
+    if sx or sy:
+        # measured from where the sprites are; cells may leave empty padding at the right or bottom
+        w, cols = sx or (None, None)
+        h, rows = sy or (None, None)
+        if w is None:
+            w = h if h and sheet.W % h == 0 else sheet.W
+            cols = sheet.W // w
+        if h is None:
+            hs = [z for z in _clean_sizes(cy, sheet.H)] or [sheet.H]
+            h = next((z for z in hs if abs(z - w) <= w // 4), hs[-1] if len(hs) else sheet.H)
+            rows = sheet.H // h
+        first = (cols, rows, w, h)
+        _, rest = _divisor_grids(sheet, cx, cy)
+        return "spacing between sprites (cells may end before the image edge)", [first] + [g for g in rest if g != first][:2]
+    return _divisor_grids(sheet, cx, cy)
+
+
+def _divisor_grids(sheet, cx, cy):
+    widths = _clean_sizes(cx, sheet.W)
+    heights = _clean_sizes(cy, sheet.H)
+    if not widths and not heights:
+        fits = [s for s in (16, 32, 64, 48, 24, 128, 8) if s < max(sheet.W, sheet.H) and sheet.W % s <= 1 and sheet.H % s <= 1]
+        if fits:
+            return "no empty pixel lines between cells (they touch); square sizes that fit", \
+                [(sheet.W // s, sheet.H // s, s, s) for s in fits[:3]]
+    how = "cell borders on empty pixel lines"
+    if not widths:
+        widths = [sheet.H] if heights == [] and sheet.W % sheet.H == 0 else [h for h in heights[:3] if sheet.W % h == 0] or [sheet.W]
+    if not heights:
+        heights = [w for w in widths[:3] if sheet.H % w == 0] or [sheet.H]
+    pairs = [(w, h) for w in widths[:3] for h in heights[:3]]
+    pairs.sort(key=lambda p: (p[0] * p[1], abs(p[0] - p[1])))
+    return how, [(sheet.W // w, sheet.H // h, w, h) for w, h in pairs[:3]]
+
+
+def _parse_pair(text, flag):
+    found = re.match(r"^\s*(\d+)\s*[xX*,]\s*(\d+)\s*$", text or "")
+    if not found or int(found.group(1)) < 1 or int(found.group(2)) < 1:
+        raise ToolFailure("%s takes AxB with whole numbers, e.g. %s 8x10" % (flag, flag))
+    return int(found.group(1)), int(found.group(2))
+
+
+def _parse_rows(text, rows):
+    if not text:
+        return list(range(rows))
+    out = []
+    for part in text.split(","):
+        found = re.match(r"^\s*(\d+)\s*(?:-\s*(\d+))?\s*$", part)
+        if not found:
+            raise ToolFailure("--rows takes row numbers from 0, e.g. --rows 2 or --rows 2-4,6")
+        lo = int(found.group(1))
+        hi = int(found.group(2)) if found.group(2) else lo
+        out += [r for r in range(lo, hi + 1) if r < rows and r not in out]
+    if not out:
+        raise ToolFailure("--rows %s selects no row; the grid has rows 0-%d" % (text, rows - 1))
+    return out
+
+
+def _image_path(project, arg):
+    if arg.startswith("res://"):
+        if project is None:
+            raise ToolFailure("%s is a res:// path but no project.godot was found; run inside the project or pass -C DIR" % arg)
+        return project / arg[6:]
+    path = Path(arg).expanduser()
+    if not path.is_absolute():
+        path = Path(os.getcwd()) / path
+    return path.resolve()
+
+
+def _res_label(project, path):
+    try:
+        return "res://" + str(Path(path).resolve().relative_to(project)).replace(os.sep, "/")
+    except (ValueError, TypeError, OSError):
+        return str(path)
+
+
+def _helper_anim(args, target, extra=None):
+    """Load a node from a saved scene in the engine. Returns (ctx, scene, data)."""
+    ctx = Ctx(args)
+    prepare(ctx)
+    body = target[6:] if target.startswith("res://") else target
+    scene_arg, _, node = body.partition(":")
+    scene_arg = ("res://" + scene_arg) if target.startswith("res://") else scene_arg
+    scene = pick_scene(ctx, scene_arg)
+    request = dict({"mode": "anim", "scene": scene, "node": node}, **(extra or {}))
+    data, result, log = run_helper(ctx, request, ctx.limit(60), "anim")
+    if data is None:
+        raise ToolFailure(helper_failure(result, log, "anim %s" % target))
+    cands = ", ".join("%s (%s)" % (p, c) for p, c in data.get("candidates", [])[:12]) or "none"
+    if data.get("error") == "load_failed":
+        errors = [m.show(c) for m, c in dedupe([m for m in log.msgs if m.is_error])[:4]]
+        raise ToolFailure("the engine could not load or instantiate %s%s" % (scene, ("\n  " + "\n  ".join(errors)) if errors else ""))
+    if data.get("error") == "no_node":
+        if not node:
+            raise ToolFailure("%s has no AnimationPlayer or AnimatedSprite2D; name a node as %s:Path/To/Node (sprite nodes: %s)"
+                              % (scene, scene, cands))
+        raise ToolFailure("no node \"%s\" in %s (paths are relative to the root \"%s\"); animation and sprite nodes: %s"
+                          % (node, scene, data.get("root_name", ""), cands))
+    if data.get("error") == "unsupported":
+        raise ToolFailure("%s:%s is a %s; give an AnimationPlayer, AnimatedSprite2D/3D or Sprite2D/3D. In this scene: %s"
+                          % (scene, data.get("path"), data.get("class"), cands))
+    return ctx, scene, data
+
+
+def _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out_path, title_rows=None):
+    """Draw the chosen cells on a checkerboard, magnified or reduced, each labelled. cells: {(c, r): info}."""
+    from PIL import Image, ImageDraw, ImageFont
+    ncols = cols if title_rows is None else min(len(row_list), 8)
+    nrows = len(row_list) if title_rows is None else -(-len(row_list) // ncols)
+    gap, margin = 2, 44 if title_rows is None else 0
+    limit_w, limit_h = 1600 - margin, 1600
+    scale = min(limit_w / float(ncols * cw), limit_h / float(nrows * ch))
+    scale = min(scale, 12.0, max(1.0, 160.0 / max(cw, ch)))
+    if scale >= 1:
+        scale = float(int(scale))
+    dw, dh = max(8, int(cw * scale)), max(8, int(ch * scale))
+    label_h = 0 if title_rows is None else 14
+    width = margin + ncols * (dw + gap) + gap
+    height = nrows * (dh + gap + label_h) + gap
+    canvas = Image.new("RGB", (width, height), (32, 32, 32))
+    tile = 8
+    board = Image.new("RGB", (dw, dh), (102, 102, 102))
+    bd = ImageDraw.Draw(board)
+    for y in range(0, dh, tile):
+        for x in range(0, dw, tile):
+            if (x // tile + y // tile) % 2:
+                bd.rectangle((x, y, x + tile - 1, y + tile - 1), fill=(153, 153, 153))
+    try:
+        font = ImageFont.load_default(size=11)
+    except TypeError:
+        font = ImageFont.load_default()
+    draw = ImageDraw.Draw(canvas)
+    resample = Image.NEAREST if scale >= 1 else Image.BOX
+    colours = {"empty": (255, 80, 80), "tiny": (255, 80, 80), "dup": (255, 220, 60), "mirror": (90, 220, 255)}
+    for slot, (c, r) in enumerate(cells):
+        if title_rows is None:
+            gx, gy = c, row_list.index(r)
+        else:
+            gx, gy = slot % ncols, slot // ncols
+        x = margin + gap + gx * (dw + gap)
+        y = gap + gy * (dh + gap + label_h) + label_h
+        x0, y0 = c * cw, r * ch
+        cell = sheet.rgba.crop((x0, y0, x0 + cw, y0 + ch))
+        if sheet.bg is not None:
+            cell.putalpha(sheet.mask.crop((x0, y0, x0 + cw, y0 + ch)))
+        cell = cell.resize((dw, dh), resample)
+        tile_img = board.copy()
+        tile_img.paste(cell, (0, 0), cell)
+        canvas.paste(tile_img, (x, y))
+        text, kind, extra = labels[(c, r)]
+        box = draw.textbbox((x + 1, y + 1), text, font=font)
+        draw.rectangle((box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1), fill=(0, 0, 0))
+        draw.text((x + 1, y + 1), text, fill=colours.get(kind, (255, 255, 255)), font=font)
+        if extra:
+            box = draw.textbbox((x + 1, y + dh - 13), extra, font=font)
+            draw.rectangle((box[0] - 1, box[1] - 1, min(box[2] + 1, x + dw - 1), box[3] + 1), fill=(0, 0, 0))
+            draw.text((x + 1, y + dh - 13), extra, fill=(120, 255, 120), font=font)
+        if title_rows is not None:
+            draw.text((x, y - label_h + 1), title_rows[slot], fill=(255, 255, 255), font=font)
+    if title_rows is None:
+        for gy, r in enumerate(row_list):
+            y = gap + gy * (dh + gap)
+            draw.text((2, y + 2), "r%d" % r, fill=(255, 255, 255), font=font)
+            draw.text((2, y + 15), "y%d" % (r * ch), fill=(200, 200, 200), font=font)
+    canvas.save(out_path)
+    return scale
+
+
+def cmd_sheet(args):
+    _pillow("sheet")
+    try:
+        project = find_project(getattr(args, "project", None))
+    except ToolFailure:
+        project = None
+    ctx = _Lite(args)
+    used = {}  # (col, row) -> ["anim[i]", ...] from an AnimatedSprite2D
+    grid_from = ""
+    grid = None
+    node_info = None
+    if args.node:
+        if ":" not in args.node.replace("res://", "", 1):
+            raise ToolFailure("--node takes res://scene.tscn:Path/To/Sprite2D (or an AnimatedSprite2D)")
+        ectx, scene, data = _helper_anim(args, args.node)
+        ctx.notes = ectx.notes
+        node_label = "%s:%s (%s)" % (scene, data["path"], data["class"])
+        if "sprite" in data:
+            info = data["sprite"]
+            node_info = info
+            if not args.image:
+                if not info["tex"].get("path"):
+                    raise ToolFailure("%s has no texture saved in a file; pass the image path" % node_label)
+                args.image = info["tex"]["path"]
+            if not (args.grid or args.cell):
+                grid = (info["h"], info["v"], None, None)
+                grid_from = "hframes=%d vframes=%d of %s" % (info["h"], info["v"], node_label)
+        elif "animsprite" in data:
+            frames = [(a["name"], i, f) for a in data["animsprite"]["anims"] for i, f in enumerate(a["frames"])]
+            atlases = {}
+            for _, _, f in frames:
+                if f.get("path") and f.get("region"):
+                    atlases[f["path"]] = atlases.get(f["path"], 0) + 1
+            if not args.image:
+                if not atlases:
+                    raise ToolFailure("%s uses no atlas regions (whole-image frames?); pass an image path and --grid" % node_label)
+                args.image = max(atlases, key=atlases.get)
+            want = to_res(ectx, args.image) if not args.image.startswith("res://") else args.image
+            sizes = {}
+            for _, _, f in frames:
+                if f.get("path") == want and f.get("region"):
+                    key = (int(f["region"][2]), int(f["region"][3]))
+                    sizes[key] = sizes.get(key, 0) + 1
+            if sizes and not (args.grid or args.cell):
+                cw, ch = max(sizes, key=sizes.get)
+                grid = (None, None, cw, ch)
+                grid_from = "region size %dx%d used by %s" % (cw, ch, node_label)
+            if sizes:
+                for name, i, f in frames:
+                    if f.get("path") == want and f.get("region"):
+                        used.setdefault((int(f["region"][0]), int(f["region"][1])), []).append("%s[%d]" % (name, i))
+            elif atlases:
+                ctx.notes.append("note: %s uses no regions of %s (its atlases: %s)" % (node_label, want, ", ".join(sorted(atlases))))
+        else:
+            raise ToolFailure("--node needs a Sprite2D/Sprite3D or AnimatedSprite2D/3D; %s is an %s" % (node_label, data["class"]))
+    if not args.image:
+        raise ToolFailure("give an image path (res:// or file) or --node res://scene.tscn:Path/To/Sprite")
+    path = _image_path(project, args.image)
+    if not path.is_file():
+        raise ToolFailure("image not found: %s" % path)
+    sheet = SheetImage(path)
+    label = _res_label(project, path) if project else str(path)
+    head = []
+    if args.grid:
+        cols, rows = _parse_pair(args.grid, "--grid")
+        cw, ch = sheet.W // cols, sheet.H // rows
+        grid_from = "--grid"
+    elif args.cell:
+        cw, ch = _parse_pair(args.cell, "--cell")
+        cols, rows = sheet.W // cw, sheet.H // ch
+        grid_from = "--cell"
+    elif grid:
+        if grid[2] is None:
+            cols, rows = grid[0], grid[1]
+            cw, ch = sheet.W // cols, sheet.H // rows
+        else:
+            cw, ch = grid[2], grid[3]
+            cols, rows = sheet.W // cw, sheet.H // ch
+    else:
+        how, guesses = guess_grids(sheet)
+        cols, rows, cw, ch = guesses[0]
+        if (cols, rows) == (1, 1):
+            how = "no cell borders found, so the image is one cell"
+        grid_from = "a GUESS (%s); candidates: " % how + ", ".join(
+            "%dx%d (cell %dx%d)" % g for g in guesses) + "; check the cell size against the labelled image before using " \
+            "these regions, and pass --grid CxR or --cell WxH to choose"
+    if cols < 1 or rows < 1 or cw < 1 or ch < 1:
+        raise ToolFailure("the grid %dx%d does not fit the %dx%d image" % (cols, rows, sheet.W, sheet.H))
+    head.append("SHEET %s %dx%d, grid %dx%d (cols x rows), cell %dx%d, frame = row*%d + col; opaque = %s"
+                % (label, sheet.W, sheet.H, cols, rows, cw, ch, cols, sheet.describe_bg()))
+    head.append("grid from " + grid_from)
+    if sheet.W % cw or sheet.H % ch or sheet.W != cols * cw or sheet.H != rows * ch:
+        head.append("note: the cells cover %dx%d of the %dx%d image; the rest is ignored" % (cols * cw, rows * ch, sheet.W, sheet.H))
+    if node_info and node_info.get("region"):
+        head.append("note: the sprite has region_enabled with region %s; hframes/vframes divide that region, not the whole image"
+                    % _n_list(node_info["region"]))
+    min_px = args.min_pixels if args.min_pixels is not None else max(3, cw * ch // 500)
+    row_list = _parse_rows(args.rows, rows)
+
+    stats = {}
+    first_seen = {}
+    for r in range(rows):
+        for c in range(cols):
+            box = (c * cw, r * ch, (c + 1) * cw, (r + 1) * ch)
+            count, _ = sheet.opaque(box)
+            sig, mirror = sheet.signature(box) if count >= min_px else (None, None)
+            stats[(c, r)] = (count, sig, mirror)
+            if sig and sig not in first_seen:
+                first_seen[sig] = r * cols + c
+    lines, region_lines, labels = [], [], {}
+    first_valid = []
+    for r in row_list:
+        parts, valid, empties = [], [], []
+
+        def flush_empties():
+            if empties:
+                parts.append(("%d-%d:empty" % (empties[0], empties[-1])) if len(empties) > 1 else "%d:empty" % empties[0])
+                del empties[:]
+
+        for c in range(cols):
+            index = r * cols + c
+            count, sig, mirror = stats[(c, r)]
+            extra = ",".join(used.get((c * cw, r * ch), []))
+            if count == 0:
+                empties.append(index)
+                labels[(c, r)] = ("%d" % index, "empty", extra)
+                continue
+            flush_empties()
+            if count < min_px:
+                parts.append("%d:%d(tiny)" % (index, count))
+                labels[(c, r)] = ("%d" % index, "tiny", extra)
+                continue
+            valid.append(index)
+            text = "%d:%d" % (index, count)
+            if first_seen.get(sig, index) != index:
+                text += "(dup%d)" % first_seen[sig]
+                labels[(c, r)] = ("%d=%d" % (index, first_seen[sig]), "dup", extra)
+            elif mirror != sig and mirror in first_seen and first_seen[mirror] != index:
+                text += "(mirror%d)" % first_seen[mirror]
+                labels[(c, r)] = ("%dm%d" % (index, first_seen[mirror]), "mirror", extra)
+            else:
+                labels[(c, r)] = ("%d" % index, "", extra)
+            parts.append(text)
+        flush_empties()
+        line = "row %d y=%d: %s -> " % (r, r * ch, " ".join(parts))
+        if valid:
+            columns = [i - r * cols for i in valid]
+            line += "valid %s (%d) = Rect2(%d*col, %d, %d, %d) col %s" % (_ranges(valid), len(valid), cw, r * ch, cw, ch, _ranges(columns))
+            first_valid.append((r, valid[0]))
+            if args.rows:
+                region_lines.append("row %d frame=[%s]" % (r, ", ".join(str(i) for i in valid)))
+                region_lines.append("  " + ", ".join("Rect2(%d, %d, %d, %d)" % (col * cw, r * ch, cw, ch) for col in columns))
+        else:
+            line += "no valid frames"
+        users = [u for c in range(cols) for u in used.get((c * cw, r * ch), [])]
+        if users:
+            line += "; used by " + _compress_users(users)
+        lines.append(line)
+    legend = ("cells as frame:opaque_px; empty and tiny (< %d px, --min-pixels) are not valid; dupN = same pixels as frame N, "
+              "mirrorN = frame N flipped horizontally; Rect2 in image px (--rows lists each one)" % min_px)
+    head.append(legend)
+    if args.first_column:
+        head.append("first valid frame of each row: " + " ".join("r%d:%d" % fv for fv in first_valid))
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:40] or "sheet"
+    stamp = time.strftime("%H%M%S")
+    out_dir = _scratch()
+    tail = []
+    try:
+        if args.first_column:
+            if first_valid:
+                out = out_dir / ("sheet-%s-first-%s.png" % (stem, stamp))
+                cells = [(i - r * cols, r) for r, i in first_valid]
+                scale = _contact_image(sheet, cells, cols, rows, cw, ch, [r for r, _ in first_valid], labels, out,
+                                       title_rows=["row %d f%d" % fv for fv in first_valid])
+                tail.append("image: %s  (first valid frame of each row, x%s, captioned row and frame, on a grey checkerboard)" % (out, _n(scale)))
+        else:
+            out = out_dir / ("sheet-%s-%s.png" % (stem, stamp))
+            cells = [(c, r) for r in row_list for c in range(cols)]
+            scale = _contact_image(sheet, cells, cols, rows, cw, ch, row_list, labels, out)
+            tail.append("image: %s  (cells x%s on a grey checkerboard; label = frame index, red = empty, yellow N=M dup, cyan NmM mirror%s)"
+                        % (out, _n(scale), "; green = animations using the cell" if used else ""))
+    except (OSError, ValueError) as exc:
+        tail.append("image: not written (%s)" % exc)
+    regions = ["REGIONS of the valid frames, in full:"] + region_lines if region_lines else []
+    emit(ctx, [(head, None), (lines, 2), (regions, 1), (tail, None)], "--rows A-B")
+    return EXIT_OK
+
+
+def _n_list(values):
+    return "(%s)" % ", ".join(_n(v) for v in values)
+
+
+def _compress_users(users):
+    """['idle0[0]', 'idle0[1]', 'run[0]'] -> 'idle0[0-1] run[0]'."""
+    by = {}
+    for u in users:
+        name, _, rest = u.rpartition("[")
+        by.setdefault(name, []).append(int(rest[:-1]))
+    return " ".join("%s[%s]" % (name, _ranges(sorted(nums))) for name, nums in by.items())
+
+
+def _frame_cells(project, images, path, h, v, frames):
+    """{frame: opaque px} for Sprite2D frames, or None when the image cannot be read."""
+    if not path or project is None:
+        return None
+    try:
+        _pillow("")
+        if path not in images:
+            images[path] = SheetImage(project / path[6:]) if path.startswith("res://") else None
+        sheet = images[path]
+        if sheet is None:
+            return None
+    except ToolFailure:
+        return None
+    cw, ch = sheet.W // max(1, h), sheet.H // max(1, v)
+    out = {}
+    for f in frames:
+        if 0 <= f < h * v:
+            c, r = f % h, f // h
+            out[f] = sheet.opaque((c * cw, r * ch, (c + 1) * cw, (r + 1) * ch))[0]
+    return out
+
+
+def _region_px(project, images, path, region):
+    if not path or project is None or not path.startswith("res://"):
+        return None
+    try:
+        _pillow("")
+        if path not in images:
+            images[path] = SheetImage(project / path[6:])
+        sheet = images[path]
+    except ToolFailure:
+        return None
+    x, y, w, h = region
+    if x < 0 or y < 0 or x + w > sheet.W + 0.01 or y + h > sheet.H + 0.01:
+        return -1
+    return sheet.opaque((x, y, x + w, y + h))[0]
+
+
+LOOP_NAMES = {0: "none", 1: "linear", 2: "pingpong"}
+
+
+def cmd_anim(args):
+    times = []
+    if args.at:
+        try:
+            times = [float(t) for t in args.at.split(",") if t.strip()]
+        except ValueError:
+            raise ToolFailure("--at takes times in seconds separated by commas, e.g. --at 0,0.05,0.1")
+    ctx, scene, data = _helper_anim(args, args.target, {"at": times, "anim": args.anim or ""})
+    project = ctx.project
+    images = {}
+    node_label = "%s:%s" % (scene, data["path"])
+    warnings = []
+    parts = []
+    if "animsprite" in data:
+        info = data["animsprite"]
+        head = ["ANIM %s (%s): autoplay=%s animation=%s speed_scale=%s, %d animations%s"
+                % (node_label, data["class"], json.dumps(info["autoplay"]), json.dumps(info["animation"]), _n(info["speed_scale"]),
+                   len(info["anims"]), (" in " + info["frames_res"]) if info.get("frames_res") and "::" not in info["frames_res"] else "")]
+        if info.get("no_frames"):
+            head.append("PROBLEM: sprite_frames is empty, so the node shows nothing")
+            emit(ctx, [(head, None)], "an animation name")
+            return EXIT_PROBLEMS
+        names = [a["name"] for a in info["anims"]]
+        if info["autoplay"] and info["autoplay"] not in names:
+            warnings.append("autoplay %s is not an animation of this SpriteFrames" % json.dumps(info["autoplay"]))
+        body = []
+        for anim in info["anims"]:
+            if args.anim and anim["name"] != args.anim:
+                continue
+            frames = anim["frames"]
+            line = "%s fps=%s loop=%s frames=%d" % (anim["name"], _n(anim["fps"]), "yes" if anim["loop"] else "no", len(frames))
+            atlases = {f.get("path") for f in frames}
+            sizes = {(f["region"][2], f["region"][3]) for f in frames if f.get("region")}
+            durations = [f["d"] for f in frames]
+            same_grid = (len(atlases) == 1 and len(sizes) == 1 and all(f.get("region") for f in frames)
+                         and all(f["region"][0] % f["region"][2] == 0 and f["region"][1] % f["region"][3] == 0 for f in frames))
+            items = []
+            for i, f in enumerate(frames):
+                if same_grid:
+                    text = "%d,%d" % (f["region"][0] // f["region"][2], f["region"][1] // f["region"][3])
+                elif f.get("region"):
+                    text = "Rect2%s" % _n_list(f["region"]) + ("" if len(atlases) == 1 else "@" + os.path.basename(f.get("path") or "?"))
+                else:
+                    text = os.path.basename(f.get("path") or "null")
+                if abs(f["d"] - 1.0) > 1e-6:
+                    text += "(x%s)" % _n(f["d"])
+                items.append(text)
+                if f.get("region"):
+                    px = _region_px(project, images, f.get("path"), f["region"])
+                    if px == -1:
+                        warnings.append("%s[%d] Rect2%s reaches outside %s" % (anim["name"], i, _n_list(f["region"]), f.get("path")))
+                    elif px == 0:
+                        warnings.append("%s[%d] Rect2%s is an empty (fully transparent) region of %s"
+                                        % (anim["name"], i, _n_list(f["region"]), f.get("path")))
+                elif not f.get("path"):
+                    warnings.append("%s[%d] has no texture" % (anim["name"], i))
+            if same_grid:
+                w, h = next(iter(sizes))
+                line += " from %s, cell %sx%s, (col,row): " % (next(iter(atlases)), _n(w), _n(h))
+            elif len(atlases) == 1 and next(iter(atlases)):
+                line += " from %s: " % next(iter(atlases))
+            else:
+                line += ": "
+            line += " ".join(capped(items, args.keys, "more frames"))
+            if any(abs(d - 1.0) > 1e-6 for d in durations):
+                line += "  ((xD) = relative frame duration)"
+            body.append(line)
+        if args.anim and not body:
+            raise ToolFailure("no animation %s here; animations: %s" % (json.dumps(args.anim), ", ".join(names)))
+        parts = [(head, None), (body, 1)]
+    elif "sprite" in data:
+        info = data["sprite"]
+        tex = info["tex"]
+        head = ["SPRITE %s (%s): texture %s hframes=%d vframes=%d frame=%d%s" % (
+            node_label, data["class"], tex.get("path") or "(none)", info["h"], info["v"], info["frame"],
+            (" region=Rect2%s" % _n_list(info["region"])) if info.get("region") else "")]
+        head.append("(no animations on a Sprite2D itself; for its frame grid run `gdcheck sheet --node %s`)" % node_label)
+        parts = [(head, None)]
+    else:
+        info = data["player"]
+        anims = info["anims"]
+        names = [a["name"] for a in anims]
+        root_text = "%s -> %s (%s)" % (info["root_node"], info["root_name"], info["root_class"]) if info["root_class"] else \
+            "%s (does not resolve)" % info["root_node"]
+        head = ["ANIM %s (AnimationPlayer): root_node=%s, autoplay=%s, %d animations"
+                % (node_label, root_text, json.dumps(info["autoplay"]) if info["autoplay"] else "(none)", len(anims))]
+        if not info["root_class"]:
+            warnings.append("root_node %s does not resolve from the AnimationPlayer, so no track can reach its node" % info["root_node"])
+        if info["autoplay"] and info["autoplay"] not in names:
+            warnings.append("autoplay %s is not an animation of this player" % json.dumps(info["autoplay"]))
+        if args.anim and args.anim not in names:
+            raise ToolFailure("no animation %s here; animations: %s" % (json.dumps(args.anim), ", ".join(names)))
+        if anims:
+            head.append("track line: tN type path [-> target class, property type] interp/update: value@time ...")
+        body = []
+        for anim in anims:
+            if "detail" not in anim:
+                continue
+            length = anim["length"]
+            line = "%s length=%s loop=%s step=%s" % (anim["name"], _n(length), LOOP_NAMES.get(anim["loop"], anim["loop"]), _n(anim["step"]))
+            if anim["name"] == info["autoplay"]:
+                line += " [autoplay]"
+            if not anim["detail"]:
+                line += " (no tracks)"
+            body.append(line)
+            for tr in anim["detail"]:
+                where = "%s t%d" % (anim["name"], tr["i"])
+                text = "  t%d %s %s" % (tr["i"], tr["type"], tr["path"])
+                if tr.get("why"):
+                    text += " [UNRESOLVED: %s]" % tr["why"]
+                    warnings.append("%s: path %s does not resolve: %s" % (where, tr["path"], tr["why"]))
+                elif tr.get("target"):
+                    text += " -> " + tr["target"] + ((" " + tr["ptype"]) if tr.get("ptype") else "")
+                if tr["type"] in ("value", "bezier", "position_3d", "rotation_3d", "scale_3d", "blend_shape"):
+                    text += " " + tr["interp"]
+                    if tr.get("update"):
+                        text += "/" + tr["update"]
+                if not tr["on"]:
+                    text += " DISABLED"
+                if not tr["wrap"]:
+                    text += " no-wrap"
+                keys = []
+                for key in tr["keys"]:
+                    item = "%s@%s" % (key[1], _n(key[0]))
+                    if len(key) > 2:
+                        item += "~e%s" % _n(key[2])
+                    keys.append(item)
+                if tr["n"] > len(keys):
+                    keys.append("(+%d keys not sent)" % (tr["n"] - len(keys)))
+                text += ": " + (" ".join(capped(keys, args.keys, "more keys; --keys N")) if keys else "(no keys)")
+                body.append(text)
+                late = [k for k in tr["keys"] if k[0] > length + 1e-4]
+                if late:
+                    warnings.append("%s: %d key(s) after the length %s (first at %s); they never play"
+                                    % (where, len(late), _n(length), _n(late[0][0])))
+                if tr["type"] == "method" and anim["loop"] != 0:
+                    at_end = [k for k in tr["keys"] if abs(k[0] - length) < 1e-4]
+                    if at_end:
+                        warnings.append("%s: method key %s at the very end of a looping animation may not fire, or fire again at the start"
+                                        % (where, at_end[0][1]))
+                for method in tr.get("missing", []):
+                    warnings.append("%s: method %s() is not defined on %s" % (where, method, tr.get("target")))
+                kind = tr.get("ptype") or tr.get("vtype")
+                if tr.get("update") == "continuous" and kind in ("bool", "int"):
+                    warnings.append("%s: %s is %s but the track updates continuously; use update=discrete (\"update\": 1)"
+                                    % (where, tr["path"], kind))
+                sprite = tr.get("sprite")
+                if sprite:
+                    total = sprite["h"] * sprite["v"]
+                    vals = tr.get("ints", [])
+                    if tr["path"].endswith(":frame"):
+                        bad = sorted({v for v in vals if isinstance(v, int) and not 0 <= v < total})
+                        if bad:
+                            warnings.append("%s: frame value(s) %s outside 0-%d (hframes %d x vframes %d)"
+                                            % (where, ",".join(map(str, bad)), total - 1, sprite["h"], sprite["v"]))
+                        cells = _frame_cells(project, images, sprite["tex"].get("path"), sprite["h"], sprite["v"],
+                                             [v for v in vals if isinstance(v, int)])
+                        empty = sorted(f for f, px in (cells or {}).items() if px == 0)
+                        if empty:
+                            warnings.append("%s: frame(s) %s show an empty (transparent) cell of %s"
+                                            % (where, ",".join(map(str, empty)), sprite["tex"].get("path")))
+                    else:
+                        bad = sorted({tuple(v) for v in vals if isinstance(v, list) and not (0 <= v[0] < sprite["h"] and 0 <= v[1] < sprite["v"])})
+                        if bad:
+                            warnings.append("%s: frame_coords %s outside hframes %d x vframes %d" % (where, bad, sprite["h"], sprite["v"]))
+            for sample in anim.get("at", []):
+                paths = {tr["i"]: tr["path"] for tr in anim["detail"]}
+                vals = " ".join("%s=%s" % (paths.get(i, "t%d" % i), v) for i, v in sample["values"])
+                text = "  at %s" % _n(sample["t"])
+                if sample["wrapped"]:
+                    text += " (=%s, %s)" % (_n(sample["local"]), {"end": "past the end", "loop": "looped", "pingpong": "ping-pong"}[sample["wrapped"]])
+                text += ": " + (vals or "(no value tracks)")
+                if sample["fired"]:
+                    text += "; method keys fired so far: " + ", ".join(sample["fired"])
+                body.append(text)
+        steps = {}
+        for anim in anims:
+            if anim["name"] == "RESET" or anim["length"] <= 0.0011:
+                continue
+            steps.setdefault(_n(anim["step"]), []).append(anim["name"])
+        if len(steps) > 1:
+            order = sorted(steps.items(), key=lambda kv: -len(kv[1]))
+            head.append("note: steps differ between animations: " + "; ".join(
+                "%s in %s" % (step, ", ".join(capped(names_, 8))) for step, names_ in order))
+        if args.anim and len(anims) > 1:
+            head.append("animations: " + ", ".join("%s(%ss)" % (a["name"], _n(a["length"])) for a in anims))
+        parts = [(head, None), (body, 1)]
+    tail = ["WARNINGS (%d)" % len(warnings)] + ["- " + w for w in capped(warnings, 30, "more warnings")] if warnings else ["WARNINGS: none"]
+    parts.append((tail, None))
+    emit(ctx, parts, "an animation name")
+    return EXIT_PROBLEMS if warnings else EXIT_OK
+
+
 # --------------------------------------------------------------------------- command line
 
 def cmd_exec(args):
@@ -1720,6 +3028,65 @@ def build_parser():
     p.add_argument("--fps", type=int, default=60, metavar="F", help="game frames per second while rendering (default 60)")
     p.add_argument("--driver", metavar="NAME", help="rendering driver to force, e.g. opengl3 or vulkan (default: the project's)")
     p.set_defaults(func=cmd_shot)
+
+    p = sub.add_parser("glsl-import", parents=[common], help="rebuild invalid .glsl shader imports in place (writes .import files)",
+                       description="Headless imports cannot compile .glsl compute shaders and mark them valid=false, which makes "
+                                   "scenes that use them fail to load. This removes those marks and re-imports the project once "
+                                   "with the editor and a rendering device, in place. The only gdcheck command that writes into "
+                                   "the project.")
+    p.set_defaults(func=cmd_glsl_import)
+
+    p = sub.add_parser("trace", parents=[common], help="measure one object in an image: colour, box, outline polygon",
+                       description="Find the object under --at in an image and print its mean colour, the bounding box of its solid "
+                                   "core and of its full silhouette (outline, rim and soft edge included), its extreme points and a "
+                                   "simplified outline polygon, in image pixels. With --node res://scene.tscn:Path/To/Sprite2D the "
+                                   "same measurements are also given in the sprite's parent space (position, offset, centered, scale, "
+                                   "flip and rotation applied), ready to paste. Writes a magnified overlay image to check by eye. "
+                                   "Edges come from alpha when the image has transparency, otherwise from colour distance to the "
+                                   "surrounding background. Read-only.")
+    p.add_argument("image", nargs="?", help="res:// or file path of the image (default: the --node sprite's texture)")
+    p.add_argument("--at", required=True, metavar="X,Y", help="a pixel on the object, in image pixels")
+    p.add_argument("--node", metavar="res://scene.tscn:Path", help="Sprite2D showing the image; adds parent-space coordinates")
+    p.add_argument("--edge", type=float, default=0.3, metavar="F",
+                   help="silhouette edge as a fraction of the core's contrast (default 0.3; lower reaches further into soft edges)")
+    p.add_argument("--max-error", type=float, default=1.0, metavar="PX", help="polygon simplification tolerance in pixels (default 1.0)")
+    p.add_argument("--max-size", type=int, default=600, metavar="PX", help="largest search window in pixels (default 600)")
+    p.set_defaults(func=cmd_trace)
+
+    p = sub.add_parser("sheet", parents=[common], help="sprite-sheet grid: opaque pixels per cell, empty/duplicate cells, regions, labelled image",
+                       description="Cut an image into a grid and print one line per row: each cell's frame index and opaque-pixel "
+                                   "count, with empty and near-empty cells, duplicates and horizontal mirrors flagged, then the valid "
+                                   "frames' indices and ready-to-paste Rect2 regions. Writes a contact image under $KAPPA_SCRATCH "
+                                   "(default /tmp/kappa) with every cell labelled by frame index on a grey checkerboard. The grid comes "
+                                   "from --grid, --cell, or --node (a Sprite2D's hframes/vframes, or the region size an AnimatedSprite2D's "
+                                   "SpriteFrames uses, whose frames are then marked on their cells); otherwise it is guessed from empty "
+                                   "pixel lines and the candidates are listed. Images without alpha use the dominant border colour as "
+                                   "background. Read-only; --node starts the engine, the rest does not.")
+    p.add_argument("image", nargs="?", help="res:// or file path of the image (default: the --node sprite's texture)")
+    p.add_argument("--grid", metavar="COLSxROWS", help="number of columns and rows, e.g. 8x10")
+    p.add_argument("--cell", metavar="WxH", help="cell size in pixels, e.g. 64x64")
+    p.add_argument("--node", metavar="res://scene.tscn:Path", help="take the grid (and default image) from this Sprite2D or AnimatedSprite2D")
+    p.add_argument("--rows", metavar="A-B", help="only these rows (from 0, e.g. 2 or 2-4,6); also lists every Rect2 in full")
+    p.add_argument("--first-column", action="store_true",
+                   help="image of only the first valid frame of each row, captioned, to compare facings")
+    p.add_argument("--min-pixels", type=int, metavar="N", help="cells with fewer opaque pixels count as near-empty (default: area/500, at least 3)")
+    p.set_defaults(func=cmd_sheet)
+
+    p = sub.add_parser("anim", parents=[common], help="every animation, track and key of an AnimationPlayer or AnimatedSprite2D",
+                       description="Load a saved scene and print, for an AnimationPlayer, each animation's length, loop mode, step "
+                                   "and autoplay, then one line per track: index, type, path, the node and property type it reaches "
+                                   "(or why it does not resolve), interpolation/update mode, and its keys as value@time (method keys "
+                                   "as name(args)@time). Warnings: unresolved paths, keys after the length, a method key at the end of "
+                                   "a looping animation, continuous update on a bool or int, frame keys outside hframes*vframes or on "
+                                   "an empty cell, undefined methods; differing steps are noted. --at samples every track at given "
+                                   "times. For an AnimatedSprite2D: each animation's fps, loop and frames (atlas cell or Rect2, "
+                                   "relative duration), with empty or out-of-image regions flagged. Read-only.")
+    p.add_argument("target", metavar="res://scene.tscn[:Path/To/Node]",
+                   help="scene and node path from the scene root; without :Path the first AnimationPlayer (or AnimatedSprite2D) is used")
+    p.add_argument("anim", nargs="?", help="only this animation (others are still listed by name and length)")
+    p.add_argument("--at", metavar="T1,T2", help="print every track's value at these times in seconds, plus method keys fired by then")
+    p.add_argument("--keys", type=int, default=24, metavar="N", help="keys (or frames) shown per track (default 24)")
+    p.set_defaults(func=cmd_anim)
     return parser
 
 

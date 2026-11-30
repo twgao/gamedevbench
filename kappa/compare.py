@@ -23,7 +23,8 @@ PUBLISHED = {
     "published:opus48": ROOT / "results/opus48_claude_code_runtime_video_full_333/final_results.json",
 }
 # USD per million tokens: (uncached input, cached input, output). OpenAI standard short-context, read 2026-11-27.
-PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
+PRICES = {"gpt-6-luna": (0.10, 0.01, 0.50),  # third-party listings, Oct 2026; cached input assumed at 10%; not confirmed
+          "gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
           "gpt-6-astra": (10.0, 1.0, 50.0), "gpt-5.6-sol": (4.0, 0.40, 20.0)}
 
 
@@ -33,8 +34,21 @@ def load(name):
     return {row["task_name"]: row for row in data["tasks"]}
 
 
+# Anthropic list prices per million tokens: (input, 5-minute cache write, cache read, output), read 2026-11-29.
+CLAUDE_PRICES = {"claude-opus-5-5": (4.0, 5.0, 0.20, 20.0), "claude-sonnet-5-5": (2.0, 2.5, 0.10, 10.0),
+                 "claude-fable-5-2": (8.0, 10.0, 0.20, 40.0), "claude-haiku-5-5": (0.10, 0.125, 0.01, 0.50)}
+
+
 def cost(row):
-    price = next((v for k, v in PRICES.items() if k in str(row.get("model", "")).lower()), None)
+    model = str(row.get("model", "")).lower()
+    claude = next((v for k, v in CLAUDE_PRICES.items() if k in model), None)
+    if claude:
+        # The SDK's reported cost double-counts resumed sessions, so price the token counts instead. Kappa counts
+        # cache reads and writes inside input_tokens; the vendor Claude Code solver does not.
+        read, write, inp = (row.get(k, 0) or 0 for k in ("cache_read_tokens", "cache_write_tokens", "input_tokens"))
+        fresh = inp - read - write if inp >= read + write else inp
+        return (fresh * claude[0] + write * claude[1] + read * claude[2] + (row.get("output_tokens", 0) or 0) * claude[3]) / 1e6
+    price = next((v for k, v in PRICES.items() if k in model), None)
     if not price:
         return row.get("cost_usd") or 0.0
     cached = min(row.get("cache_read_tokens", 0) or 0, row.get("input_tokens", 0) or 0)
