@@ -9,6 +9,9 @@ The model, its tools and its file access are the vendor runtime's. Kappa adds, b
   time     a stated time budget and an internal deadline
   verify   a second pass that re-checks the work from disk (resume the session, or a fresh reviewer)
   lean     a compact Codex system prompt and no unused Codex prompt blocks, to cut the prefix re-sent per request
+  cachekey a stable provider cache key (Codex), so tasks share the cached prefix instead of each starting cold
+  sysguide / guidefirst   the guidance placed before the task text (system part or head of the message), where
+           every task shares it
 
 The switch set comes from the KAPPA_PROFILE environment variable so two runs can differ in exactly one
 switch. `none` reproduces the vendor solver's behaviour and is the control for every comparison.
@@ -60,11 +63,36 @@ PROFILES = {
     "v11-lean-verify": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "verify-resume"},
     "v12-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange"},  # v11 + no-change guard + scene warnings
     "v13-lean": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange"},  # v12 + half-size extents line (no effect; text removed again)
+    # v12 text with a shared provider cache (kappa/cache_proxy.py). v14/v15 forced Codex onto HTTP, which changed
+    # its behaviour; v16 keeps its WebSocket transport. -key: the stable key alone. -sys: the guidance (ungated) in
+    # the system part, where every task shares it. -first: the guidance at the head of the first message (not
+    # cached by the provider). -lt: also without the Codex tool text the agent does not use (web search, goals).
+    "v14-key": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange", "cachekey", "httponly"},
+    "v14-sys": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "httponly", "sysguide"},
+    "v14-first": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "httponly", "guidefirst"},
+    "v15-sys": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "httponly", "sysguide", "leantools"},
+    "v16-key": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange", "cachekey"},
+    "v16-sys": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "sysguide"},
+    "v16-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "sysguide", "leantools"},
+    # v16-lt with the test-scene block kept in the first message, after the task text.
+    "v17-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "sysguide", "leantools", "robustuser"},
+    # The guidance (ungated) at the head of the first message, its end marked as a cache breakpoint by the relay:
+    # next to the task text, as in v12, and shared by every task.
+    "v18-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "guidefirst", "breakpoint", "leantools"},
+    # The bulk of the guidance (ungated) at the head of the first message, cached through a breakpoint; then the task
+    # text; then the test-scene block, whose rules are followed only when they come after the task.
+    "v19": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "guidefirst", "breakpoint", "robustuser"},
+    "v19-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "guidefirst", "breakpoint", "robustuser", "leantools"},
+    # One-factor variants of v16-key, to separate the effects of tool text, gating and guidance placement.
+    "x-key-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange", "cachekey", "leantools"},
+    "x-key-ungated": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey"},
+    "x-first-bp": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "guidefirst", "breakpoint"},
     "guide-robust": {"guide", "robust", "visual", "cleanup", "time"},
     "v0-verify": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-resume"},
     "v0-review": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-fresh"},
 }
-KNOWN_FEATURES = {"guide", "robust", "craft", "trace", "cnative", "gate", "nochange", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh", "lean"}
+KNOWN_FEATURES = {"guide", "robust", "craft", "trace", "cnative", "gate", "nochange", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh", "lean",
+                  "cachekey", "shard1", "shard8", "sysguide", "guidefirst", "leantools", "httponly", "robustuser", "breakpoint"}
 RESERVE_SECONDS = 20          # kept back for cleanup and writing the result
 MIN_VERIFY_SECONDS = 100      # skip the second pass when less than this remains
 VERIFY_SHARE = 0.30           # share of the budget held for the second pass
@@ -84,6 +112,11 @@ LEAN_INSTRUCTIONS = KAPPA_ROOT / "codex_base.md"
 LEAN_CATALOG = KAPPA_ROOT / "codex_catalog.json"
 LEAN_CODEX_CONFIG = ("skills.include_instructions=false", "include_collaboration_mode_instructions=false")
 LEAN_CODEX_DISABLED_FEATURES = ("multi_agent",)
+# `leantools` (measured on real requests through kappa/cache_proxy.py, codex-cli 0.172.0): the hosted web-search tool
+# is 2,464 tokens of every request and the three goal tools 632; together 42% of the 7,366-token static prefix.
+# `codex debug prompt-input` does not show either, so the earlier `lean` measurement missed them. In a full run the
+# agent searched the web in 7 of 333 tasks and never used a goal tool.
+LEANTOOLS_CODEX_OPTIONS = ("--disable", "goals", "-c", 'web_search="disabled"')
 
 
 def parse_profile(value: Optional[str]) -> tuple[str, set]:
@@ -97,12 +130,12 @@ def parse_profile(value: Optional[str]) -> tuple[str, set]:
     return name, features
 
 
-def _lean_codex_options(model: Optional[str]) -> list:
+def _lean_codex_options(model: Optional[str], instructions: Path = LEAN_INSTRUCTIONS) -> list:
     """Global Codex options for the `lean` switch. Paths are inside the package, which the sandbox mounts in place."""
     options = []
     for feature in LEAN_CODEX_DISABLED_FEATURES:
         options.extend(["--disable", feature])
-    options.extend(["-c", f"model_instructions_file={json.dumps(str(LEAN_INSTRUCTIONS))}"])
+    options.extend(["-c", f"model_instructions_file={json.dumps(str(instructions))}"])
     catalog = json.loads(LEAN_CATALOG.read_text(encoding="utf-8"))
     if model and model in {entry.get("slug") for entry in catalog.get("models", [])}:
         options.extend(["-c", f"model_catalog_json={json.dumps(str(LEAN_CATALOG))}"])
@@ -138,6 +171,8 @@ class KappaSolver(BaseSolver):
         self.runtime = "claude" if (model or "").lower().startswith("claude") else "codex"
         self.profile_name, self.features = parse_profile(os.environ.get("KAPPA_PROFILE"))
         self._claude_costs = {}
+        self._cache_proxy = None
+        self._shared_instructions: Optional[Path] = None
         self.confined = os.environ.get("GAMEDEVBENCH_CONFINED") == "1"
         self.log: list[dict] = []
 
@@ -159,6 +194,14 @@ class KappaSolver(BaseSolver):
         deadline = started + budget - RESERVE_SECONDS if budget else None
         remaining = lambda: (deadline - time.time()) if deadline else None
 
+        try:
+            return self._solve(instruction, started, budget, remaining)
+        finally:
+            if self._cache_proxy:
+                self._cache_proxy.stop()
+                self._cache_proxy = None
+
+    def _solve(self, instruction: str, started: float, budget: float, remaining) -> SolverResult:
         workspace = Path.cwd()
         before = self._snapshot(workspace)
         digest_before = self._digest(workspace) if "nochange" in self.features else None
@@ -168,6 +211,12 @@ class KappaSolver(BaseSolver):
             environment["PATH"] = f"{KAPPA_ROOT / 'bin'}:{environment.get('PATH', '')}"
         environment["KAPPA_SCRATCH"] = str(SCRATCH)
 
+        if "sysguide" in self.features and self.runtime == "codex":
+            # Codex sends this file as its first system message, ahead of everything that names the task.
+            self._shared_instructions = SCRATCH.parent / "kappa_codex_instructions.md"
+            self._shared_instructions.write_text(
+                LEAN_INSTRUCTIONS.read_text(encoding="utf-8").rstrip("\n") + prompts.SHARED_SYSTEM_HEAD
+                + prompts.shared_guidance(self.features, int(budget // 60)), encoding="utf-8")
         if self.features:
             prompt = prompts.build_task_prompt(instruction, self.features, int(budget // 60))
         else:
@@ -240,6 +289,12 @@ class KappaSolver(BaseSolver):
         result["rate_limited"] = result["status"] == "error" and self.is_rate_limit_error(result["error"])
         entry = {"stage": name, "status": result["status"], "seconds": round(time.time() - started, 1),
                  "resumed": bool(session)}
+        if self._cache_proxy:
+            # [input, cached] per model request, to show where the uncached input went.
+            entry["requests"] = self._cache_proxy.take_usage()
+            if name == "solve":
+                entry["first_request"] = self._cache_proxy.first_shape
+            entry["transports"] = dict(self._cache_proxy.transports)
         if result["usage"]:
             entry.update(input=result["usage"].input_tokens, cached=result["usage"].cache_read_tokens,
                          output=result["usage"].output_tokens, cost=round(result["cost"], 4))
@@ -256,7 +311,11 @@ class KappaSolver(BaseSolver):
             for feature in CODEX_DISABLED_FEATURES:
                 command.extend(["--disable", feature])
         if "lean" in self.features:
-            command.extend(_lean_codex_options(self.model))
+            command.extend(_lean_codex_options(self.model, self._shared_instructions or LEAN_INSTRUCTIONS))
+        if "leantools" in self.features:
+            command.extend(LEANTOOLS_CODEX_OPTIONS)
+        if "cachekey" in self.features:
+            command.extend(self._cache_key_options(environment))
         command.extend(["-a", "never", "exec"])
         if session:
             command.append("resume")
@@ -282,6 +341,33 @@ class KappaSolver(BaseSolver):
         return {"status": status, "error": f"codex exit {code}: {stderr.strip()[-600:]}" if status == "error" else "",
                 "stdout": stdout, "usage": usage, "cost": usage.calculate_cost(model or "codex") if usage else 0.0,
                 "model": model, "session": found.group(1) if found else session}
+
+    def _cache_key_options(self, environment: dict) -> list:
+        """Starts the loopback relay once per task and points Codex at it (see kappa/cache_proxy.py).
+
+        Codex keys the provider's prompt cache to the conversation, so every task pays full price for a prefix that
+        is identical across tasks. The relay sends one key per (profile, model, shard) instead. A conversation
+        always maps to the same shard, which keeps its own requests on one cache while spreading the request rate.
+        """
+        from gamedevbench.kappa.cache_proxy import CacheKeyProxy
+
+        if not self._cache_proxy:
+            shards = 1 if "shard1" in self.features else 8 if "shard8" in self.features else 4
+            shared = "breakpoint" in self.features and "guidefirst" in self.features
+            self._cache_proxy = CacheKeyProxy(cache_key=f"kappa-{self.profile_name}-{self.model}-{self.effort}",
+                                              shards=shards, shared_head="# Working on this Godot project" if shared else None,
+                                              shared_end=prompts.TASK_HEADING if shared else None).start()
+        for name in ("NO_PROXY", "no_proxy"):  # the relay is local; only its upstream leg uses the provider proxy
+            environment[name] = "127.0.0.1,localhost"
+        if "httponly" in self.features:
+            # A provider entry without WebSocket support: Codex posts every request over HTTP. Kept to reproduce
+            # the v14/v15 runs; with identical prompts it ran 18% fewer commands per task and scored lower.
+            provider = {"name": "OpenAI", "base_url": self._cache_proxy.base_url, "wire_api": "responses",
+                        "requires_openai_auth": True, "supports_websockets": False}
+            table = "{" + ", ".join(f"{key}={json.dumps(value)}" for key, value in provider.items()) + "}"
+            return ["-c", f"model_providers.kappa={table}", "-c", 'model_provider="kappa"']
+        # The built-in provider with another base URL keeps Codex's own transport (WebSocket) and request shape.
+        return ["-c", f"openai_base_url={json.dumps(self._cache_proxy.base_url)}"]
 
     @staticmethod
     def _run(command: list, environment: dict, limit: Optional[float]) -> tuple[str, str, str, int]:

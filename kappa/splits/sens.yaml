@@ -1,0 +1,21 @@
+# Tasks whose result changed between v12-lean and the shared-cache profiles (v14 to v16), for cheap repeat checks.
+tasks:
+- task_0003
+- task_0019
+- task_0029
+- task_0060
+- task_0064
+- task_0068
+- task_0069
+- task_0094
+- task_0165
+- task_0171
+- task_0174
+- task_0178
+- task_0184
+- task_0185
+- task_0186
+- task_0264
+- task_0266
+- task_0268
+- task_0300

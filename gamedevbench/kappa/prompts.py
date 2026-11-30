@@ -298,12 +298,33 @@ def _gated_craft(instruction: str) -> str:
     return "\n- ".join([head] + kept) + ("" if kept and kept[-1].endswith("\n") else "\n")
 
 
-def build_task_prompt(instruction: str, features: set, minutes: int) -> str:
-    """The first message for the solving stage."""
-    text = instruction + BASE
+SHARED_HEAD = """# Working on this Godot project
+
+The task is the last section of this message, under "The task". Everything before it is how to work here.
+"""
+
+SHARED_HEAD_RECAP = """# Working on this Godot project
+
+The task is near the end of this message, under "The task". The sections before it and the section after it are
+how to work here.
+"""
+
+TASK_HEADING = "\n## The task\n\n"   # ends the shared part of a `guidefirst` message; the task text follows it
+
+SHARED_SYSTEM_HEAD = """
+
+# Working on this Godot project
+
+The user's message is the task text. Everything below is how to work here.
+"""
+
+
+def build_guidance(instruction: str, features: set, minutes: int) -> str:
+    """Every block that follows the task text. With no `gate` switch it does not depend on the task."""
+    text = BASE
     if "guide" in features:
         text += GUIDE
-    if "robust" in features:
+    if "robust" in features and "robustuser" not in features:
         text += ROBUST
     if "gdcheck" in features:
         text += GDCHECK
@@ -323,3 +344,28 @@ def build_task_prompt(instruction: str, features: set, minutes: int) -> str:
     if "time" in features and minutes > 0:
         text += TIME.format(minutes=minutes)
     return text
+
+
+def shared_guidance(features: set, minutes: int) -> str:
+    """The task-independent guidance, byte-identical for every task of a run so a provider can cache it once."""
+    return build_guidance("", features - {"gate"}, minutes)
+
+
+def build_task_prompt(instruction: str, features: set, minutes: int) -> str:
+    """The first message for the solving stage.
+
+    Default: the task text, then the guidance. `guidefirst`: the guidance, then the task text; the provider shares
+    it across tasks only when the relay marks its end as a cache breakpoint (`breakpoint`). `sysguide`: the task text
+    only; the runtime puts the guidance in the system part, which every task shares (see `shared_guidance`), but
+    where its rules were followed less often.
+    """
+    if "sysguide" in features:
+        # `robustuser`: the test-scene block follows the task text. Placed before the task or in the system part its
+        # rules were followed less often (an effect postponed to the end of an animation, a material set in one
+        # place only).
+        return instruction + ("\n" + ROBUST if {"robust", "robustuser"} <= features else "")
+    if "guidefirst" in features:
+        if {"robust", "robustuser"} <= features:
+            return SHARED_HEAD_RECAP + shared_guidance(features, minutes) + TASK_HEADING + instruction + "\n" + ROBUST
+        return SHARED_HEAD + shared_guidance(features, minutes) + TASK_HEADING + instruction
+    return instruction + build_guidance(instruction, features, minutes)
