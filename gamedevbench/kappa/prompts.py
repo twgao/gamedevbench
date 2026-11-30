@@ -229,6 +229,15 @@ You have about {minutes} minutes in total, and you are stopped without warning w
 required work first, verify it, and finish. Do not spend time on unrequested polish.
 """
 
+# For runtimes that can move a command to a background task (the Antigravity CLI does this with slow commands).
+FOREGROUND = """
+## Running commands
+
+Run every command in the foreground and wait for it to finish. Give a slow command (a render, a game run) a
+wait long enough to cover it. Do not leave a command running as a background task, and do not end your reply
+while a command is still running or while you are waiting for its output.
+"""
+
 VERIFY_RESUME = """Before you stop, do one independent verification pass of the work you just did.
 
 Re-read the task text below. Write each concrete requirement as one line with PASS or FAIL and the file line
@@ -341,6 +350,8 @@ def build_guidance(instruction: str, features: set, minutes: int) -> str:
         text += CLAUDE_EXTRA
     if "cleanup" in features:
         text += CLEAN
+    if "foreground" in features:
+        text += FOREGROUND
     if "time" in features and minutes > 0:
         text += TIME.format(minutes=minutes)
     return text

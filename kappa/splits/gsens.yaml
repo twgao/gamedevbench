@@ -1,0 +1,39 @@
+# Tasks Gemini 4 Hydrogen (low, v12-lean) failed in at least one of two runs and GPT-6.2 Sol passed in at
+# least one of two. For screening Gemini variants; biased toward failures, so compare arms only with each other.
+tasks:
+- task_0003
+- task_0019
+- task_0020
+- task_0037
+- task_0044
+- task_0059
+- task_0068
+- task_0081
+- task_0094
+- task_0117
+- task_0131
+- task_0152
+- task_0154
+- task_0172
+- task_0173
+- task_0177
+- task_0178
+- task_0180
+- task_0256
+- task_0258
+- task_0259
+- task_0264
+- task_0266
+- task_0268
+- task_0281
+- task_0282
+- task_0283
+- task_0284
+- task_0285
+- task_0287
+- task_0288
+- task_0289
+- task_0290
+- task_0291
+- task_0300
+- task_0308

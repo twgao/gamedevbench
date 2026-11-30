@@ -87,12 +87,18 @@ PROFILES = {
     "x-key-lt": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "gate", "nochange", "cachekey", "leantools"},
     "x-key-ungated": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey"},
     "x-first-bp": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "lean", "nochange", "cachekey", "guidefirst", "breakpoint"},
+    # Gemini through the Antigravity CLI. g1: the v12 text plus a note to keep commands in the foreground (the CLI
+    # moves slow ones to background tasks and can then wait on them until the deadline). g1-verify adds the review
+    # pass that the Claude profiles use.
+    "g1": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "gate", "nochange", "foreground"},
+    "g1-verify": {"guide", "robust", "gdcheck", "craft", "trace", "visual", "cleanup", "time", "gate", "nochange", "foreground", "verify-resume"},
     "guide-robust": {"guide", "robust", "visual", "cleanup", "time"},
     "v0-verify": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-resume"},
     "v0-review": {"guide", "gdcheck", "visual", "cleanup", "time", "verify-fresh"},
 }
 KNOWN_FEATURES = {"guide", "robust", "craft", "trace", "cnative", "gate", "nochange", "selftest", "gdcheck", "visual", "cleanup", "time", "verify-resume", "verify-fresh", "lean",
-                  "cachekey", "shard1", "shard8", "sysguide", "guidefirst", "leantools", "httponly", "robustuser", "breakpoint"}
+                  "cachekey", "shard1", "shard8", "sysguide", "guidefirst", "leantools", "httponly", "robustuser", "breakpoint",
+                  "foreground"}
 RESERVE_SECONDS = 20          # kept back for cleanup and writing the result
 MIN_VERIFY_SECONDS = 100      # skip the second pass when less than this remains
 VERIFY_SHARE = 0.30           # share of the budget held for the second pass
