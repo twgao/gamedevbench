@@ -56,7 +56,10 @@ def _runtime_agent(agent: str, model: Optional[str]) -> str:
     """The Kappa harness drives a vendor runtime chosen by model; confine it exactly like that runtime."""
     if agent != "kappa":
         return agent
-    return "claude-code" if (model or "").lower().startswith("claude") else "codex"
+    lowered = (model or "").lower()
+    if lowered.startswith("gemini"):  # Kappa's Gemini runtime: same hosts, key and private home as gemini-cli
+        return "gemini-cli"
+    return "claude-code" if lowered.startswith("claude") else "codex"
 
 
 def _anthropic_gateway_host() -> Optional[str]:

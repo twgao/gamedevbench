@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kappa solver: a harness around a vendor agent runtime (Codex CLI or Claude Code).
+"""Kappa solver: a harness around a vendor agent runtime (Codex CLI, Claude Code or Google's Antigravity CLI).
 
 The model, its tools and its file access are the vendor runtime's. Kappa adds, behind switches:
   guide    a working method aimed at the benchmark's published failure causes
@@ -168,7 +168,9 @@ class KappaSolver(BaseSolver):
         super().__init__(timeout_seconds, debug, use_mcp, use_runtime_video)
         self.model = model
         self.effort = effort
-        self.runtime = "claude" if (model or "").lower().startswith("claude") else "codex"
+        lowered = (model or "").lower()
+        self.runtime = "claude" if lowered.startswith("claude") else "agy" if lowered.startswith("gemini") else "codex"
+        self._agy_usage: dict = {}
         self.profile_name, self.features = parse_profile(os.environ.get("KAPPA_PROFILE"))
         self._claude_costs = {}
         self._cache_proxy = None
@@ -281,6 +283,8 @@ class KappaSolver(BaseSolver):
         try:
             if self.runtime == "claude":
                 result = asyncio.run(self._claude(prompt, environment, limit, session))
+            elif self.runtime == "agy":
+                result = self._agy(prompt, environment, limit, session)
             else:
                 result = self._codex(prompt, environment, limit, session)
         except Exception as error:  # the workspace is still graded, so report and carry on
@@ -369,10 +373,69 @@ class KappaSolver(BaseSolver):
         # The built-in provider with another base URL keeps Codex's own transport (WebSocket) and request shape.
         return ["-c", f"openai_base_url={json.dumps(self._cache_proxy.base_url)}"]
 
+    # ------------------------------------------------------------------ Antigravity CLI runtime (Gemini models)
+    def _agy(self, prompt: str, environment: dict, limit: Optional[float], session: Optional[str]) -> dict:
+        """Runs Google's Antigravity CLI (`agy`) headless with a Gemini API key.
+
+        `agy` is the CLI Google tunes for Gemini 4; gemini-cli states it is not. Settings are passed for this
+        session only (`--settings`), so nothing is written to the user's own configuration. A model is named by a
+        slug that carries the effort (`gemini-4-hydrogen-low`).
+        """
+        settings = {"modelProvider": "gemini", "toolPermission": "always-proceed"}
+        if self.confined:
+            # Provider-mediated web reads and the browser are invisible to the network boundary, so deny them here,
+            # as the benchmark's gemini-cli policy does for its web tools.
+            settings["permissions"] = {"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]}
+        slug = self.model or "gemini-4-hydrogen"
+        if not re.search(r"-(low|medium|high|xhigh|max)$", slug):
+            slug = f"{slug}-{self.effort or 'medium'}"
+        command = ["agy", "--print", prompt, "--output-format", "stream-json", "--dangerously-skip-permissions",
+                   "--model", slug, "--settings", json.dumps(settings)]
+        if session:
+            command.extend(["--conversation", session])
+        environment = dict(environment, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+
+        status, stdout, stderr, code = self._run(command, environment, limit, stdin=subprocess.DEVNULL)
+        conversation, final, last_usage = session, None, None
+        for line in stdout.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            body = event.get(event.get("event") or "") or {}
+            if not isinstance(body, dict):
+                continue
+            conversation = body.get("conversation_id") or event.get("conversation_id") or conversation
+            if isinstance(body.get("usage"), dict):
+                last_usage = body["usage"]
+            if event.get("event") == "result":
+                final = body
+        usage = None
+        if last_usage:
+            # A resumed conversation reports session totals; keep only what this stage added.
+            seen = self._agy_usage.get(conversation, {}) if session else {}
+            part = {key: max(0, int(last_usage.get(key) or 0) - int(seen.get(key) or 0)) for key in
+                    ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")}
+            if session and any(int(last_usage.get(key) or 0) < int(seen.get(key) or 0) for key in part):
+                part = {key: int(last_usage.get(key) or 0) for key in part}  # the CLI reported this stage alone
+            self._agy_usage[conversation] = dict(last_usage)
+            usage = TokenUsage(input_tokens=part["input_tokens"], output_tokens=part["output_tokens"] + part["thinking_tokens"],
+                               cache_read_tokens=part["cache_read_tokens"],
+                               total_tokens=part["input_tokens"] + part["output_tokens"] + part["thinking_tokens"])
+        failed = final is not None and str(final.get("status", "")).upper() == "ERROR"
+        if status == "completed" and (code != 0 or failed or final is None):
+            status = "error"
+        detail = (final or {}).get("error") or stderr.strip()[-600:]
+        return {"status": status, "error": f"agy exit {code}: {detail}" if status == "error" else "",
+                "stdout": stdout, "usage": usage, "cost": usage.calculate_cost(self.model or slug) if usage else 0.0,
+                "model": self.model or slug, "session": conversation}
+
     @staticmethod
-    def _run(command: list, environment: dict, limit: Optional[float]) -> tuple[str, str, str, int]:
+    def _run(command: list, environment: dict, limit: Optional[float], stdin=None) -> tuple[str, str, str, int]:
         """Runs a command in its own process group so a deadline also stops the engines it started."""
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    env=environment, cwd=os.getcwd(), start_new_session=True)
         try:
             stdout, stderr = process.communicate(timeout=limit if limit and limit > 0 else None)

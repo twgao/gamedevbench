@@ -39,7 +39,13 @@ MODEL_PRICING = [
     ("o1-mini", {"input": 3.00, "cached_input": 3.00, "output": 12.00}),
     ("o1", {"input": 15.00, "cached_input": 15.00, "output": 60.00}),
     ("codex", {"input": 1.25, "cached_input": 0.125, "output": 10.00}),
-    # Google Gemini
+    # Google Gemini (Gemini 4 and 3.8 Flash read from aistudio.google.com/docs/pricing on 2026-11-30; Carbon and
+    # Argon are the prices in force from 2026-12-01, 3.8 Flash the introductory price valid to 2026-12-31)
+    ("gemini-4-carbon", {"input": 4.00, "cached_input": 0.20, "output": 20.00}),
+    ("gemini-4-argon", {"input": 4.00, "cached_input": 0.20, "output": 20.00}),
+    ("gemini-4-neon", {"input": 3.00, "cached_input": 0.15, "output": 15.00}),
+    ("gemini-4-hydrogen", {"input": 1.50, "cached_input": 0.075, "output": 7.50}),
+    ("gemini-3.8-flash", {"input": 0.75, "cached_input": 0.075, "output": 3.75}),
     ("gemini-3.1-pro-preview", {"input": 2.00, "cached_input": 0.20, "output": 12.00}),
     ("gemini-3-pro-preview", {"input": 2.00, "cached_input": 0.20, "output": 12.00}),
     ("gemini-3.1-flash-lite-preview", {"input": 0.25, "cached_input": 0.025, "output": 1.50}),
