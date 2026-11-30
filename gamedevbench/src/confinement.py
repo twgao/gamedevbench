@@ -39,6 +39,7 @@ DEFAULT_PROVIDER_HOSTS = {
         "cloudcode-pa.googleapis.com",
         "generativelanguage.googleapis.com",
         "oauth2.googleapis.com",
+        "aiplatform.googleapis.com",  # Gemini on Vertex AI (Kappa's Gemini runtime)
     ),
     "mini-swe": ("api.anthropic.com", "api.openai.com"),
     "opencode": ("openrouter.ai",),
@@ -204,6 +205,11 @@ def _stage_private_home(agent: str, destination: Path) -> None:
                 source_home / ".gemini" / name,
                 destination / ".gemini" / name,
             )
+        # Kappa's Gemini runtime on Vertex AI: a short-lived token minted outside the sandbox (kappa/vertex_adc.py).
+        _copy_file_if_present(
+            source_home / ".config" / "kappa-gdb" / "vertex_token.json",
+            destination / ".config" / "kappa-gdb" / "vertex_token.json",
+        )
     elif agent == "opencode":
         _copy_file_if_present(
             source_home / ".local" / "share" / "opencode" / "auth.json",

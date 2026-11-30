@@ -29,7 +29,12 @@ PUBLISHED = {
 PRICES = {"gpt-6-luna": (0.10, 0.01, 0.50, 0.125),
           "gpt-6.2-astra": (8.0, 0.40, 40.0, 10.0), "gpt-6.2-sol": (2.0, 0.10, 10.0, 2.50),
           "gpt-6.1-sol": (2.0, 0.10, 10.0, 2.50), "gpt-6-astra": (10.0, 1.0, 50.0, 12.5),
-          "gpt-5.6-sol": (4.0, 0.40, 20.0, 5.0)}
+          "gpt-5.6-sol": (4.0, 0.40, 20.0, 5.0),
+          # Gemini 4, read from ai.google.dev/gemini-api/docs/pricing on 2026-11-30 (Argon and Carbon at the price
+          # in force from 2026-12-01). Implicit caching has no write charge, so the write rate is the input rate.
+          "gemini-4-hydrogen": (1.50, 0.075, 7.50, 1.50), "gemini-4-neon": (3.0, 0.15, 15.0, 3.0),
+          "gemini-4-argon": (4.0, 0.20, 20.0, 4.0), "gemini-4-carbon": (4.0, 0.20, 20.0, 4.0),
+          "gemini-3.8-flash": (0.75, 0.075, 3.75, 0.75)}
 
 
 def load(name):

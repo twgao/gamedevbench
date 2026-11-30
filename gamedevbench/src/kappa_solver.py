@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from gamedevbench.kappa import prompts
+from gamedevbench.kappa import prompts, vertex_adc
 from gamedevbench.src.base_solver import BaseSolver
 from gamedevbench.src.utils.data_types import SolverResult, TokenUsage
 from gamedevbench.src.utils.prompts import create_task_prompt
@@ -174,6 +174,7 @@ class KappaSolver(BaseSolver):
         self.profile_name, self.features = parse_profile(os.environ.get("KAPPA_PROFILE"))
         self._claude_costs = {}
         self._cache_proxy = None
+        self._vertex = None
         self._shared_instructions: Optional[Path] = None
         self.confined = os.environ.get("GAMEDEVBENCH_CONFINED") == "1"
         self.log: list[dict] = []
@@ -197,13 +198,16 @@ class KappaSolver(BaseSolver):
         remaining = lambda: (deadline - time.time()) if deadline else None
 
         try:
-            return self._solve(instruction, started, budget, remaining)
+            return self._solve(config, instruction, started, budget, remaining)
         finally:
             if self._cache_proxy:
                 self._cache_proxy.stop()
                 self._cache_proxy = None
+            if self._vertex:
+                self._vertex.stop()
+                self._vertex = None
 
-    def _solve(self, instruction: str, started: float, budget: float, remaining) -> SolverResult:
+    def _solve(self, config: dict, instruction: str, started: float, budget: float, remaining) -> SolverResult:
         workspace = Path.cwd()
         before = self._snapshot(workspace)
         digest_before = self._digest(workspace) if "nochange" in self.features else None
@@ -375,13 +379,22 @@ class KappaSolver(BaseSolver):
 
     # ------------------------------------------------------------------ Antigravity CLI runtime (Gemini models)
     def _agy(self, prompt: str, environment: dict, limit: Optional[float], session: Optional[str]) -> dict:
-        """Runs Google's Antigravity CLI (`agy`) headless with a Gemini API key.
+        """Runs Google's Antigravity CLI (`agy`) headless, on Vertex AI or with a Gemini API key.
 
         `agy` is the CLI Google tunes for Gemini 4; gemini-cli states it is not. Settings are passed for this
         session only (`--settings`), so nothing is written to the user's own configuration. A model is named by a
-        slug that carries the effort (`gemini-4-hydrogen-low`).
+        slug that carries the effort (`gemini-4-hydrogen-low`). When the benchmark staged a Vertex AI token
+        (see `kappa/vertex_adc.py`) the CLI signs in with it; otherwise it uses GEMINI_API_KEY.
         """
-        settings = {"modelProvider": "gemini", "toolPermission": "always-proceed"}
+        settings = {"toolPermission": "always-proceed"}
+        if self._vertex is None and (record := vertex_adc.load()):
+            if vertex_adc.seconds_left(record) < (limit or 0) + 60:
+                return {"status": "error", "error": "Vertex AI token expires before this stage could finish; "
+                        "run kappa/vertex_token_push.sh", "stdout": "", "usage": None, "cost": 0.0,
+                        "model": self.model or "gemini", "session": session}
+            self._vertex = vertex_adc.MetadataStandIn(record).start()
+        if self._vertex is None:
+            settings["modelProvider"] = "gemini"
         if self.confined:
             # Provider-mediated web reads and the browser are invisible to the network boundary, so deny them here,
             # as the benchmark's gemini-cli policy does for its web tools.
@@ -394,6 +407,8 @@ class KappaSolver(BaseSolver):
         if session:
             command.extend(["--conversation", session])
         environment = dict(environment, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+        if self._vertex:
+            environment.update(self._vertex.environment())
 
         status, stdout, stderr, code = self._run(command, environment, limit, stdin=subprocess.DEVNULL)
         conversation, final, last_usage = session, None, None
@@ -421,9 +436,11 @@ class KappaSolver(BaseSolver):
             if session and any(int(last_usage.get(key) or 0) < int(seen.get(key) or 0) for key in part):
                 part = {key: int(last_usage.get(key) or 0) for key in part}  # the CLI reported this stage alone
             self._agy_usage[conversation] = dict(last_usage)
-            usage = TokenUsage(input_tokens=part["input_tokens"], output_tokens=part["output_tokens"] + part["thinking_tokens"],
-                               cache_read_tokens=part["cache_read_tokens"],
-                               total_tokens=part["input_tokens"] + part["output_tokens"] + part["thinking_tokens"])
+            # The CLI reports uncached input and cache reads separately, and counts thinking inside output
+            # (total = input + output). This module's convention is that input includes the cache reads.
+            sent = part["input_tokens"] + part["cache_read_tokens"]
+            usage = TokenUsage(input_tokens=sent, output_tokens=part["output_tokens"],
+                               cache_read_tokens=part["cache_read_tokens"], total_tokens=sent + part["output_tokens"])
         failed = final is not None and str(final.get("status", "")).upper() == "ERROR"
         if status == "completed" and (code != 0 or failed or final is None):
             status = "error"
