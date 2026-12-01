@@ -30,6 +30,8 @@ from $0.063 to $0.072). Pass counts are unchanged.
 | **Kappa v8-claude + Claude Opus 5.5** | high | 281 | 84.4% | $0.21 |
 | **Kappa v19 + GPT-6.2 Sol** (shared prompt cache) | low | 278, 277 | 83.3% | **$0.048** |
 | **Kappa g1 + Gemini 4 Hydrogen** (Antigravity CLI, v12 text) | medium | 277, 276 | 83.0% | $0.132 |
+| Kappa g1 + Gemini 4 Neon | medium | 278 | 83.5% | $0.354 |
+| Kappa g1 + Gemini 4 Neon (52 tasks stopped at the time limit) | high | 273 | 82.0% | $0.599 |
 | Kappa v16-key + GPT-6.2 Sol (v12 prompts, shared cache key only) | low | 277, 276 | 83.0% | $0.053 |
 | Kappa v19-lt + GPT-6.2 Sol (v19 without web-search and goal tools) | low | 275, 277 | 82.9% | $0.045 |
 | Kappa v16-lt + GPT-6.2 Sol (guidance in the system part, no web or goal tools) | low | 277, 275 | 82.9% | $0.038 |
@@ -226,6 +228,7 @@ judgement from generated images.
 | Kappa v12-lean + Gemini 4 Hydrogen, low | | 35, 36 | $0.078 |
 | Antigravity CLI + Gemini 4 Hydrogen (control), medium | | 34 | $0.162 |
 | Kappa g1 + Gemini 4 Hydrogen, medium | | 35, 35 | $0.159 |
+| Kappa g1 + Gemini 4 Neon, high | | 35 | $0.621 |
 
 - On fair, fully specified tasks the plain agent already passes about 96%, so the harness adds little there beyond
   lower cost: about 11% lower with `v12-lean`, about 40% lower with `v19` (72 of 72 in two runs). Most of its
@@ -268,7 +271,7 @@ task. All runs: Antigravity CLI (`agy`) 1.5.20, Vertex AI global endpoint, 2026-
   did not prevent this.
 
 Models and list prices, from Google's model and pricing pages read 2026-11-30 (USD per million tokens, standard
-tier; all have a 1,048,576-token context and 65,536 output tokens by default). Only Hydrogen was run.
+tier; all have a 1,048,576-token context and 65,536 output tokens by default). Hydrogen, Neon and Carbon were run.
 
 | Model | Google's description | Input | Cached input | Output | Thinking levels (default) |
 |---|---|---|---|---|---|
@@ -299,6 +302,42 @@ How it runs:
 - **To run**: start the token loop, then `MODEL=gemini-4-hydrogen EFFORT=medium SPLIT=all PARALLEL=14
   kappa/run_arms.sh q1 kappa:g1@a1 kappa:none@a1`.
 
+### Neon and Carbon (2026-12-01)
+
+Neither larger model beats Hydrogen at medium effort by more than run-to-run variation, and both cost several times
+more. All runs: profile `g1`, one run per arm, `agy` 1.5.20 on Vertex AI. Carbon is priced at its rate from
+2026-12-01 ($4 input, $20 output per million tokens).
+
+| Arm | Tasks | Time limit | Passed | Stopped at the limit | Seconds per task | Cost per task |
+|---|---|---|---|---|---|---|
+| Hydrogen medium (reference) | 333 | 600 s | 277, 276 | 3, 2 | 96 | $0.132 |
+| Neon medium | 333 | 600 s | 278 | 9 | 236 | $0.354 |
+| Neon high | 333 | 600 s | 273 | 52 | 366 | $0.599 |
+| Neon high, its 52 stopped tasks again | 52 | 1,200 s | 31 (24 at 600 s) | 1 | 548 | $0.951 |
+| Neon high | 36 held-out | 600 s | 35 | 5 | 389 | $0.621 |
+| Carbon low | 24 random (`gscreen`) | 600 s | 20 | 12 | 467 | $0.646 |
+| Carbon medium | 24 random | 600 s | 15 | 15 | 518 | $0.876 |
+| Carbon high | 24 random | 600 s | 11 | 16 | 546 | $0.917 |
+| Carbon high | 64 hard (`front`) | 1,800 s | 14 | 15 | 1,173 | $1.606 |
+
+- **Neon medium equals Hydrogen medium**: 278 against 277 and 276; per task 4 gained and 3 lost, then 5 and 3. It
+  costs 2.7 times as much and takes 2.5 times as long.
+- **Neon high runs out of time.** 52 tasks reached the 600-second limit and 28 of them failed; 10 of its 11 losses
+  against Hydrogen are such tasks. Replacing those 52 results with a run at a 1,200-second limit gives 280 of 333
+  (an estimate, not a benchmark-condition score): against Hydrogen 6 gained and 3 lost, then 7 and 3. That is
+  inside the 3 to 7 tasks by which repeat runs differ, at 4.8 times the cost.
+- **Carbon does not fit the limit at any effort.** A reply takes 16 to 33 s on average (Hydrogen 6 s), so half to
+  two thirds of tasks are cut off, and no full run was made. With an 1,800-second limit on the 64 tasks that
+  Hydrogen or GPT-6.2 Sol failed at least once, Carbon high passes 14, the same count as Neon high inside 600 s
+  (Hydrogen 8 and 7, GPT 10 and 9, Neon medium 11), at $1.61 per task.
+- **What the larger models add**: Neon high and Carbon high both pass 0100, 0190 and 0267, which no Hydrogen `g1` or
+  GPT-6.2 Sol `v12-lean` or `v19` run passed. Each has passed at least once in earlier runs of other setups (8, 2
+  and 1 of 85 full runs), so they are hard tasks, not new ground.
+- **Load matters for the slow models.** The two Neon full runs shared the VM with 64 agents in total. Short replies
+  then took 19 s at the 90th percentile, against 10 s when 26 agents ran alone, and about 20 s per task went to
+  replies that stalled. Neon high's 273 is therefore somewhat low; a quieter run would be expected between 273
+  and the 280 estimate. No request was refused for rate.
+
 ## Visual judging
 
 `gamedevbench/kappa/vjudge.py` renders a project and asks a separate model session to judge it against the
@@ -314,16 +353,19 @@ finished ones), so it is not part of the solving loop.
 - `kappa/regress.py --a RUNS --b RUNS`: per-task pass-rate changes between two groups of runs.
 - `kappa/splits/`: `all`, `dev`, `val`, `test`, `hard` (tasks v1 failed in at least 2 of 7 runs), and `sens` (19
   tasks whose result changed between v12 and the shared-cache profiles, for cheap repeat checks), `gsens` (36 tasks
-  Gemini failed and GPT passed, for screening Gemini variants) and `tiles` (22 tile tasks, for checking `gdcheck
-  sheet`).
+  Gemini failed and GPT passed, for screening Gemini variants), `tiles` (22 tile tasks, for checking `gdcheck
+  sheet`), `gscreen` (24 random tasks, for measuring cost and time before a full run), `front` (64 tasks that
+  failed at least one of four reference runs) and `nhto` (the 52 tasks Neon high did not finish in time).
+- A longer time limit is the runner's `--solver-timeout SECONDS`; `run_arms.sh` does not pass it, so those runs
+  used a copy of the launcher with the option added.
 - `kappa/vertex_token_push.sh loop`: keeps the Vertex AI token on the VM fresh while Gemini runs are in progress.
 
 ## Limits
 
 - Scores after v3 are tuned on the full benchmark (see above).
 - Claude runs use a Claude Max subscription; their costs are list-price estimates from token counts.
-- Gemini was run with one model (Hydrogen), one control run at medium effort, and prices taken from the Gemini API
-  list, not from a Vertex AI bill. A Gemini run stops authenticating within an hour if the token loop stops.
+- Gemini has two runs per arm for Hydrogen only: Neon and Carbon have one run each, the medium control has one,
+  and prices are taken from the Gemini API list, not from a Vertex AI bill. A Gemini run stops authenticating within an hour if the token loop stops.
 - The shared prompt cache depends on undocumented Codex behaviour (its WebSocket message format and the
   `openai_base_url` setting, codex-cli 0.172.0) and on OpenAI's cache rules as documented on 2026-11-30. The relay
   falls back to passing requests through unchanged if a message does not parse, and the run header's `requests` and
